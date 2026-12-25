@@ -471,7 +471,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
     }
 
     const signingSecret = getOAuthSigningSecret(env);
-    if (!signingSecret) {
+    if (!signingSecret || !options.onSendAuthEmail) {
       return jsonResponse({ error: "unavailable" }, 503);
     }
 
@@ -507,7 +507,6 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
       newsletterOptIn,
       aiClientId: pending.aiClient,
       consentVersion,
-      sessionTtlSeconds: sessionTtl,
       tokenTtlSeconds: tokenTtl,
       now,
     });
@@ -539,6 +538,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
     return jsonWithCookies(
       {
         ok: true,
+        verification_required: true,
         member: completed.member,
         suppressed: completed.suppressed,
         newsletter_opt_in: completed.newsletterOptIn,
@@ -546,7 +546,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
         ...(safeNext ? { next: safeNext } : {}),
       },
       201,
-      [clearPendingCookie(), ...buildSessionCookieHeaders(completed.sessionToken, sessionCookieOpts)],
+      [clearPendingCookie()],
     );
   }
 
