@@ -43,3 +43,21 @@ regexTarget = "secret"
 regexes = [
   '^k[12]\.privateKey$',
 ]
+
+[[allowlists]]
+description = "Allow synthetic public ML-DSA-65 and PKCE cross-language test vectors"
+condition = "AND"
+paths = [
+  '^test/shared/pq-v2-vectors\.json$',
+]
+regexTarget = "secret"
+regexes = [
+  '^v2\.vec-mldsa65-k1\.[A-Za-z0-9_-]+\.CWaG4Hv-Dg5qZDi5[A-Za-z0-9_-]+AAAAAAAABgwRGB4l$',
+  '^eyJhbGciOiJNTC1EU0EtNjUiLCJ0eXAiOiJKV1QiLCJraWQiOiJ2ZWMtbWxkc2E2NS1rMSJ9\.[A-Za-z0-9_-]+\.8s15a6BUa9o4t693[A-Za-z0-9_-]+AAAAAAAABQwOFRgb$',
+  '^u88FETq80kVQ8ofV[A-Za-z0-9_-]+DdD1WFdlVqkHtGpw$',
+  '^dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk$',
+  '^E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM$',
+  '^NvG2PEbcHIU9HnWY8sXxUPYdIn3imIo2-s3ky1Or1qw$',
+  '^QSzB0f2XuQOXHyYREQMvH-X33AT981J6eFn-Zah7810$',
+  '^vec-nonce-2026-12-25$',
+]
