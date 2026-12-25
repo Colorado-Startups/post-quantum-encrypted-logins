@@ -134,8 +134,13 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       "registration",
       getNow(),
       member.id,
+      { rpId: options.rpId, expectedOrigin: options.expectedOrigin },
     );
-    if (!challengeRow) {
+    if (
+      !challengeRow ||
+      challengeRow.rp_id !== options.rpId ||
+      challengeRow.expected_origin !== options.expectedOrigin
+    ) {
       return jsonResponse({ error: "invalid_challenge" }, 400);
     }
 
@@ -145,7 +150,8 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       expectedOrigin: challengeRow.expected_origin,
       expectedRpId: challengeRow.rp_id,
       requireUserVerification: options.requireUserVerification,
-      requirePostQuantum: challengeRow.require_post_quantum === 1,
+      requirePostQuantum:
+        Boolean(options.requirePostQuantum) || challengeRow.require_post_quantum === 1,
     });
     if (!verified.ok) return jsonResponse({ error: verified.code }, 400);
 
@@ -213,8 +219,21 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       return jsonResponse({ error: "invalid" }, 400);
     }
 
-    const challengeRow = await consumeWebAuthnChallenge(env.DB, challenge, "authentication", getNow());
-    if (!challengeRow) return jsonResponse({ error: "invalid_challenge" }, 400);
+    const challengeRow = await consumeWebAuthnChallenge(
+      env.DB,
+      challenge,
+      "authentication",
+      getNow(),
+      undefined,
+      { rpId: options.rpId, expectedOrigin: options.expectedOrigin },
+    );
+    if (
+      !challengeRow ||
+      challengeRow.rp_id !== options.rpId ||
+      challengeRow.expected_origin !== options.expectedOrigin
+    ) {
+      return jsonResponse({ error: "invalid_challenge" }, 400);
+    }
 
     const credId = response["id"];
     if (typeof credId !== "string" || credId.length === 0) {
@@ -222,7 +241,9 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     }
     const passkey = await getPasskeyById(env.DB, credId);
     if (!passkey) return jsonResponse({ error: "invalid_credentials" }, 401);
-    if (challengeRow.require_post_quantum === 1 && !isPostQuantumCoseAlg(passkey.cose_alg)) {
+    const requirePostQuantum =
+      Boolean(options.requirePostQuantum) || challengeRow.require_post_quantum === 1;
+    if (requirePostQuantum && !isPostQuantumCoseAlg(passkey.cose_alg)) {
       return jsonResponse({ error: "POST_QUANTUM_REQUIRED" }, 401);
     }
 

@@ -91,28 +91,39 @@ export async function consumeWebAuthnChallenge(
   ceremony: "registration" | "authentication",
   now: Date = new Date(),
   memberId?: string,
+  expected?: { rpId?: string | undefined; expectedOrigin?: string | undefined },
 ): Promise<WebAuthnChallengeRow | null> {
   if (!challenge || challenge.length < 16 || challenge.length > 256) return null;
   const challengeHash = await sha256Hex(challenge);
   const nowIso = now.toISOString();
-  const stmt = memberId
-    ? db
-        .prepare(
-          `UPDATE member_webauthn_challenges
-           SET consumed_at = ?
-           WHERE challenge_hash = ? AND ceremony = ? AND member_id = ? AND consumed_at IS NULL AND expires_at > ?
-           RETURNING *`,
-        )
-        .bind(nowIso, challengeHash, ceremony, memberId, nowIso)
-    : db
-        .prepare(
-          `UPDATE member_webauthn_challenges
-           SET consumed_at = ?
-           WHERE challenge_hash = ? AND ceremony = ? AND consumed_at IS NULL AND expires_at > ?
-           RETURNING *`,
-        )
-        .bind(nowIso, challengeHash, ceremony, nowIso);
-  const row = await stmt.first<WebAuthnChallengeRow>();
+  const clauses = [
+    "challenge_hash = ?",
+    "ceremony = ?",
+    "consumed_at IS NULL",
+    "expires_at > ?",
+  ];
+  const bindings: unknown[] = [nowIso, challengeHash, ceremony, nowIso];
+  if (memberId !== undefined) {
+    clauses.push("member_id = ?");
+    bindings.push(memberId);
+  }
+  if (expected?.rpId !== undefined) {
+    clauses.push("rp_id = ?");
+    bindings.push(expected.rpId);
+  }
+  if (expected?.expectedOrigin !== undefined) {
+    clauses.push("expected_origin = ?");
+    bindings.push(expected.expectedOrigin);
+  }
+  const row = await db
+    .prepare(
+      `UPDATE member_webauthn_challenges
+       SET consumed_at = ?
+       WHERE ${clauses.join(" AND ")}
+       RETURNING *`,
+    )
+    .bind(...bindings)
+    .first<WebAuthnChallengeRow>();
   return row ?? null;
 }
 
