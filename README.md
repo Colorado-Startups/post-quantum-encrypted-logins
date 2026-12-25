@@ -30,6 +30,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-11 | `packages/totp/`, `packages/webauthn/` | Planned (P1) | TOTP MFA & recovery-code HTTP handlers, passkey management routes, and `requireStepUp` middleware |
 | PQ-9 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (P1) | OS Keychain / Credential Manager `SecretStore` and zero-WebView-exposure Tauri 2 auth IPC bridge |
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Planned (P1) | Unified `createPqAuthRouter`, step-up account deletion/export, and scheduled expired-record cleanup |
+| PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Planned (P1) | Browser-facing `GET /authorize` and interactive consent flow for AI connectors and OIDC federation |
 | PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (P2) | iOS `ASWebAuthenticationSession` / Universal Links, `ASAuthorizationController`, and Windows Hello passkey bridges |
 | PQ-13 | `packages/totp/`, `tools/`, `docs/` | Planned (P2) | Zero-dep PQ keygen CLI, batched D1 `pqe1` envelope rotation, and live edge PQ/JWKS diagnostics |
 | PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Planned (P2) | Runnable Cloudflare Worker example and tag-triggered npm OIDC provenance / `crates.io` release pipeline |
