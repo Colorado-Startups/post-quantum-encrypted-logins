@@ -58,6 +58,7 @@ export {
 } from "./store.js";
 
 export {
+  MAX_RETURN_PATH_LENGTH,
   OAUTH_PENDING_COOKIE,
   OAUTH_PENDING_TTL_SECONDS,
   OAUTH_STATE_COOKIE,

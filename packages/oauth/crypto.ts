@@ -368,7 +368,10 @@ export async function verifyOidcIdToken(
   const expectedKty = header.alg === "RS256" ? "RSA" : "EC";
   const candidates = headerKid ? keys.filter((k) => k.kid === headerKid) : keys;
   const jwk = candidates.find(
-    (k) => k.kty === expectedKty && (k.use === undefined || k.use === "sig"),
+    (k) =>
+      k.kty === expectedKty &&
+      (k.use === undefined || k.use === "sig") &&
+      (k.alg === undefined || k.alg === header.alg),
   );
   if (!jwk) throw new Error("Matching JWKS key not found");
 

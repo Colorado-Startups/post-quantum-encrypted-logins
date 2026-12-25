@@ -602,8 +602,13 @@ describe("oauth catalog & security primitives", () => {
     expect(sanitizeReturnPath("/account/?tab=security")).toBe("/account/?tab=security");
     expect(sanitizeReturnPath("https://evil.example/")).toBeNull();
     expect(sanitizeReturnPath("//evil.example/path")).toBeNull();
+    expect(sanitizeReturnPath("/..//evil.com")).toBeNull();
+    expect(sanitizeReturnPath("/.//evil.com")).toBeNull();
+    expect(sanitizeReturnPath("/./..//evil.com")).toBeNull();
+    expect(sanitizeReturnPath("/a/..//evil.com")).toBeNull();
     expect(sanitizeReturnPath("/\\evil.example")).toBeNull();
     expect(sanitizeReturnPath("javascript:alert(1)")).toBeNull();
     expect(sanitizeReturnPath("/ok\r\nSet-Cookie: bad=1")).toBeNull();
+    expect(sanitizeReturnPath(`/${"a".repeat(1025)}`)).toBeNull();
   });
 });

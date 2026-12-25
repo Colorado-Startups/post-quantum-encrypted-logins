@@ -117,6 +117,92 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
       client_name: string;
     }>();
     expect(rows.results?.map((r) => r.client_name)).toEqual(["Newest", "Second"]);
+
+    // Active clients with live refresh tokens MUST NOT be evicted even after access token expiry.
+    const memberCookie = await createSignedInMember("active-dcr@example.org", d1Env);
+    const activeHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      maxDcrClients: 1,
+      accessTokenTtlSeconds: 60,
+      refreshTokenTtlSeconds: 86_400,
+      now: () => new Date("2026-12-25T10:00:00Z"),
+    });
+    await env.DB.prepare("DELETE FROM ai_oauth_clients").run();
+    const actReg = (await (
+      await activeHandlers.handleRegister(
+        postJson("/api/ai-oauth/register", {
+          client_name: "Active Client",
+          redirect_uris: ["http://127.0.0.1/cb"],
+          scope: "mcp:read",
+        }),
+        d1Env,
+      )
+    ).json()) as { client_id: string };
+    const pkceAct = await createPkce();
+    const actCode = (await (
+      await activeHandlers.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: actReg.client_id,
+            redirect_uri: "http://127.0.0.1/cb",
+            code_challenge: pkceAct.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read",
+          },
+          memberCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+    await activeHandlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code: actCode.code,
+        client_id: actReg.client_id,
+        redirect_uri: "http://127.0.0.1/cb",
+        code_verifier: pkceAct.codeVerifier,
+      }),
+      d1Env,
+    );
+
+    // 2 hours later: access token expired, refresh token still live -> 503 client_capacity_exceeded.
+    const laterHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      maxDcrClients: 1,
+      now: () => new Date("2026-12-25T12:00:00Z"),
+    });
+    const capRes = await laterHandlers.handleRegister(
+      postJson("/api/ai-oauth/register", {
+        client_name: "Attacker Client",
+        redirect_uris: ["http://127.0.0.1/cb"],
+        scope: "mcp:read",
+      }),
+      d1Env,
+    );
+    expect(capRes.status).toBe(503);
+    expect(await capRes.json()).toEqual({ error: "client_capacity_exceeded" });
+
+    // Unknown ai_client_id in authorize returns 400 invalid_ai_client
+    const badAi = await laterHandlers.handleAuthorize(
+      postJson(
+        "/api/ai-oauth/authorize",
+        {
+          client_id: actReg.client_id,
+          redirect_uri: "http://127.0.0.1/cb",
+          code_challenge: pkceAct.codeChallenge,
+          code_challenge_method: "S256",
+          scope: "mcp:read",
+          ai_client_id: "not-a-real-ai-app",
+        },
+        memberCookie,
+      ),
+      d1Env,
+    );
+    expect(badAi.status).toBe(400);
+    expect(await badAi.json()).toEqual({ error: "invalid_ai_client" });
   });
 
   it("completes OAuth 2.1 PKCE S256 authorize -> token -> refresh rotation and rejects plain/replay/escalation", async () => {

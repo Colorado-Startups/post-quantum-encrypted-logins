@@ -269,7 +269,15 @@ export async function registerDcrClient(
   },
 ): Promise<
   | { ok: true; client: DcrClientRecord }
-  | { ok: false; code: "invalid_client_name" | "invalid_redirect_uri" | "invalid_ai_client" | "invalid_scope" }
+  | {
+      ok: false;
+      code:
+        | "invalid_client_name"
+        | "invalid_redirect_uri"
+        | "invalid_ai_client"
+        | "invalid_scope"
+        | "client_capacity_exceeded";
+    }
 > {
   const clientName = singleLine(input.clientName).slice(0, 120);
   if (!clientName) {
@@ -312,14 +320,15 @@ export async function registerDcrClient(
   const maxClients = Math.max(1, opts?.maxClients ?? DEFAULT_MAX_DCR_CLIENTS);
   const nowIso = (opts?.now ?? new Date()).toISOString();
 
-  // Enforce LRU cap before inserting a new DCR client, preferring clients
-  // without active unrevoked grants.
+  // Enforce LRU cap before inserting a new DCR client. Only evict idle
+  // clients with no active access/refresh grants and no unexpired auth codes;
+  // never evict active clients (deleting them breaks refresh tokens via ON DELETE SET NULL).
   const countRow = await db
     .prepare("SELECT COUNT(*) AS cnt FROM ai_oauth_clients")
     .first<{ cnt: number }>();
   let currentCount = countRow?.cnt ?? 0;
 
-  while (currentCount >= maxClients) {
+  if (currentCount >= maxClients) {
     const excess = currentCount - maxClients + 1;
     const evictedIdle = await db
       .prepare(
@@ -329,33 +338,25 @@ export async function registerDcrClient(
            FROM ai_oauth_clients c
            WHERE NOT EXISTS (
              SELECT 1 FROM ai_client_grants g
-             WHERE g.client_id = c.client_id AND g.revoked_at IS NULL AND g.access_expires_at > ?
+             WHERE g.client_id = c.client_id
+               AND g.revoked_at IS NULL
+               AND COALESCE(g.refresh_expires_at, g.access_expires_at) > ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ai_oauth_auth_codes a
+             WHERE a.client_id = c.client_id
+               AND a.consumed_at IS NULL
+               AND a.expires_at > ?
            )
            ORDER BY c.last_used_at ASC, c.created_at ASC
            LIMIT ?
          )`,
       )
-      .bind(nowIso, excess)
+      .bind(nowIso, nowIso, excess)
       .run();
-    const removedIdle = evictedIdle.meta.changes ?? 0;
-    currentCount -= removedIdle;
+    currentCount -= evictedIdle.meta.changes ?? 0;
     if (currentCount >= maxClients) {
-      const stillNeeded = currentCount - maxClients + 1;
-      const evictedAny = await db
-        .prepare(
-          `DELETE FROM ai_oauth_clients
-           WHERE client_id IN (
-             SELECT client_id
-             FROM ai_oauth_clients
-             ORDER BY last_used_at ASC, created_at ASC
-             LIMIT ?
-           )`,
-        )
-        .bind(stillNeeded)
-        .run();
-      const removedAny = evictedAny.meta.changes ?? 0;
-      if (removedAny === 0) break;
-      currentCount -= removedAny;
+      return { ok: false, code: "client_capacity_exceeded" };
     }
   }
 
@@ -427,7 +428,8 @@ export async function createAuthorizationCode(
         | "invalid_redirect_uri"
         | "invalid_pkce"
         | "invalid_scope"
-        | "invalid_resource";
+        | "invalid_resource"
+        | "invalid_ai_client";
     }
 > {
   const client = await getDcrClient(db, input.clientId);
@@ -457,10 +459,14 @@ export async function createAuthorizationCode(
     }
   }
 
-  const resolvedAiClient =
-    input.aiClientId !== undefined && input.aiClientId !== null && input.aiClientId.trim() !== ""
-      ? resolveAiClientId(input.aiClientId)
-      : client.aiClientId;
+  let resolvedAiClient: AiClientId | null = client.aiClientId;
+  if (input.aiClientId !== undefined && input.aiClientId !== null && input.aiClientId.trim() !== "") {
+    const parsedClient = resolveAiClientId(input.aiClientId);
+    if (!parsedClient) {
+      return { ok: false, code: "invalid_ai_client" };
+    }
+    resolvedAiClient = parsedClient;
+  }
 
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();

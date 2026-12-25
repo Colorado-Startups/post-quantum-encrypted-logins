@@ -239,7 +239,8 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
       },
     );
     if (!result.ok) {
-      return jsonResponse({ error: result.code }, 400);
+      const status = result.code === "client_capacity_exceeded" ? 503 : 400;
+      return jsonResponse({ error: result.code }, status);
     }
 
     const c = result.client;

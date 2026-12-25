@@ -104,13 +104,17 @@ export interface OAuthHandlerOptions {
   onSendAuthEmail?: ((dispatch: AuthEmailDispatch) => Promise<void> | void) | undefined;
 }
 
+export const MAX_RETURN_PATH_LENGTH = 1024;
+
 /**
  * Validates that a post-login redirect target is strictly a relative path
- * (blocks open redirects, protocol-relative `//`, backslashes, and schemes).
+ * (blocks open redirects, protocol-relative `//`, dot-segment `..//` bypasses,
+ * backslashes, control characters, oversized paths, and schemes).
  */
 export function sanitizeReturnPath(raw: string | null | undefined): string | null {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_RETURN_PATH_LENGTH) return null;
   if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
     return null;
   }
@@ -118,6 +122,7 @@ export function sanitizeReturnPath(raw: string | null | undefined): string | nul
   try {
     const parsed = new URL(trimmed, "https://relative.invalid");
     if (parsed.origin !== "https://relative.invalid") return null;
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) return null;
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return null;
