@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   createD1AuthHandlers,
+  createMemoryRateLimiter,
   type AuthEmailDispatch,
   type D1AuthEnv,
 } from "../../packages/cloudflare-d1/index.js";
@@ -214,6 +215,24 @@ describe("federation IdP & companion end-to-end (workerd + D1)", () => {
     const keyring = createFederationSigningKeyring({
       active: { kid: "oidc-pq-1", privateKey: pq.privateKey, publicKey: pq.publicKey },
     });
+
+    // Reject ES256 client whose signing kid is absent from es256VerifyKeys
+    expect(() =>
+      createFederationIdpHandlers({
+        issuer: ISSUER,
+        keyring,
+        es256SigningKey: { kid: "oidc-ec-1", privateKey: ec.privateKey },
+        es256VerifyKeys: [],
+        allowedAudiences: [COMPANION_ORIGIN],
+        clients: [
+          {
+            clientId: "companion-ec",
+            redirectUris: [`${COMPANION_ORIGIN}/ec/callback`],
+            idTokenAlg: "ES256",
+          },
+        ],
+      }),
+    ).toThrow(/es256VerifyKeys/);
 
     const idp = createFederationIdpHandlers({
       issuer: ISSUER,
@@ -439,6 +458,19 @@ describe("federation IdP & companion end-to-end (workerd + D1)", () => {
     );
     expect(uiDeleted.status).toBe(401);
     expect(uiDeleted.headers.get("WWW-Authenticate")).toContain("invalid_token");
+
+    // /userinfo enforces rate limiting
+    const limitedEnv: D1AuthEnv = {
+      ...d1Env,
+      AUTH_RATE_LIMIT: createMemoryRateLimiter({ limit: 0, windowMs: 60_000 }),
+    };
+    const uiLimited = await idp.handleUserInfo(
+      new Request(`${ISSUER}/api/federation/userinfo`, {
+        headers: { Authorization: `Bearer ${tok1.access_token}` },
+      }),
+      limitedEnv,
+    );
+    expect(uiLimited.status).toBe(429);
   });
 
   it("keeps founders_waitlist strictly isolated during assertion and OIDC federation flows", async () => {

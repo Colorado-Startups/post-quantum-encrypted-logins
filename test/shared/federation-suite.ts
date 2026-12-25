@@ -435,9 +435,10 @@ export function defineFederationSuite(runtimeName: string): void {
         },
       });
 
+      const { privateKey: k1Priv } = kp1;
       const tok1 = await issueVerifiedMemberAssertionV2(
         { sub: "m1", iss: ISSUER, aud: AUD_COMPANION, emailVerified: true },
-        { kid: "k1", privateKey: kp1.privateKey },
+        { kid: "k1", privateKey: k1Priv },
         { nowSeconds: NOW },
       );
       const r1 = await remote.verifyAssertion(tok1, {
@@ -456,9 +457,10 @@ export function defineFederationSuite(runtimeName: string): void {
         ],
         es256Keys: [{ kid: "ec-1", publicKey: ec.publicKey }],
       });
+      const { privateKey: k2Priv } = kp2;
       const tok2 = await issueVerifiedMemberAssertionV2(
         { sub: "m1", iss: ISSUER, aud: AUD_COMPANION, emailVerified: true },
-        { kid: "k2", privateKey: kp2.privateKey },
+        { kid: "k2", privateKey: k2Priv },
         { nowSeconds: NOW + 15 },
       );
 
@@ -505,7 +507,56 @@ export function defineFederationSuite(runtimeName: string): void {
       expect(retired.ok).toBe(false);
       if (!retired.ok) expect(retired.code).toBe("UNKNOWN_KID");
 
-      // JWKS security checks: HTTPS required, byte cap enforced, non-sig skipped, duplicate kid rejected
+      // JWKS security checks: HTTPS required, redirect blocked, byte cap enforced, non-sig skipped, duplicate kid rejected
+      let seenRedirect: RequestRedirect | undefined;
+      await fetchFederationJwks(`${ISSUER}/.well-known/jwks.json`, {
+        fetchImpl: async (_url, init) => {
+          seenRedirect = init?.redirect;
+          return new Response(JSON.stringify(currentJwks), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+      expect(seenRedirect).toBe("error");
+
+      // Concurrent refresh coalescing & failure cooldown
+      let failCalls = 0;
+      let failNowMs = NOW * 1000;
+      const flaky = createRemoteJwksVerifier({
+        jwksUrl: `${ISSUER}/.well-known/jwks.json`,
+        minRefreshIntervalMs: 10_000,
+        nowMs: () => failNowMs,
+        fetchImpl: async () => {
+          failCalls += 1;
+          await Promise.resolve();
+          return new Response(JSON.stringify(failCalls <= 1 ? { keys: [pqJwk] } : {}), {
+            status: failCalls <= 1 ? 200 : 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+      await Promise.all([flaky.getKeyring(false), flaky.getKeyring(false)]);
+      expect(failCalls).toBe(1);
+      failNowMs += 15_000;
+      await expect(
+        flaky.verifyAssertion(tok2, {
+          expectedIss: ISSUER,
+          expectedAud: AUD_COMPANION,
+          nowSeconds: NOW + 15,
+        }),
+      ).rejects.toThrow(/503/);
+      expect(failCalls).toBe(2);
+      // Within cooldown after failed refresh, do not hammer upstream JWKS again
+      failNowMs += 2_000;
+      const cooled = await flaky.verifyAssertion(tok2, {
+        expectedIss: ISSUER,
+        expectedAud: AUD_COMPANION,
+        nowSeconds: NOW + 17,
+      });
+      expect(cooled.ok).toBe(false);
+      expect(failCalls).toBe(2);
+
       await expect(
         fetchFederationJwks("http://evil.example.org/.well-known/jwks.json", {
           fetchImpl: async () => new Response('{"keys":[]}'),

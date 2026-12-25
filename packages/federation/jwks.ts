@@ -388,6 +388,7 @@ export async function fetchFederationJwks(
   try {
     const res = await fetchFn(url, {
       headers: { Accept: "application/json", "User-Agent": JWKS_USER_AGENT },
+      redirect: "error",
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -425,18 +426,29 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
 
   let cached: FederationCombinedKeyring | null = null;
   let lastFetchedAtMs = -Infinity;
+  let lastAttemptAtMs = -Infinity;
+  let inFlight: Promise<FederationCombinedKeyring> | null = null;
 
   async function refresh(): Promise<FederationCombinedKeyring> {
-    const doc = await fetchFederationJwks(validatedUrl, {
-      fetchImpl: options.fetchImpl,
-      timeoutMs: options.timeoutMs,
-      maxBytes: options.maxBytes,
-      allowHttpLoopback: options.allowHttpLoopback,
-    });
-    const imported = await importKeyringFromJwks(doc);
-    cached = imported;
-    lastFetchedAtMs = nowMs();
-    return imported;
+    if (inFlight) return await inFlight;
+    lastAttemptAtMs = nowMs();
+    inFlight = (async () => {
+      try {
+        const doc = await fetchFederationJwks(validatedUrl, {
+          fetchImpl: options.fetchImpl,
+          timeoutMs: options.timeoutMs,
+          maxBytes: options.maxBytes,
+          allowHttpLoopback: options.allowHttpLoopback,
+        });
+        const imported = await importKeyringFromJwks(doc);
+        cached = imported;
+        lastFetchedAtMs = nowMs();
+        return imported;
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return await inFlight;
   }
 
   async function getKeyring(forceRefresh = false): Promise<FederationCombinedKeyring> {
@@ -455,7 +467,7 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
   }
 
   function canRefreshForUnknownKid(): boolean {
-    return nowMs() - lastFetchedAtMs >= minRefreshIntervalMs;
+    return nowMs() - lastAttemptAtMs >= minRefreshIntervalMs;
   }
 
   async function verifyAssertion(

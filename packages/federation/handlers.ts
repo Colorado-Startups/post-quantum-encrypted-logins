@@ -177,8 +177,15 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
         throw new Error(`Client "${client.clientId}" contains invalid redirectUri "${uri}"`);
       }
     }
-    if (client.idTokenAlg === "ES256" && !options.es256SigningKey) {
-      throw new Error(`Client "${client.clientId}" requests ES256 without es256SigningKey`);
+    if (client.idTokenAlg === "ES256") {
+      if (!options.es256SigningKey) {
+        throw new Error(`Client "${client.clientId}" requests ES256 without es256SigningKey`);
+      }
+      if (!options.es256VerifyKeys?.some((k) => k.kid === options.es256SigningKey!.kid)) {
+        throw new Error(
+          `Client "${client.clientId}" ES256 signing kid "${options.es256SigningKey.kid}" is missing from es256VerifyKeys`,
+        );
+      }
     }
     clientMap.set(client.clientId, client);
   }
@@ -582,6 +589,9 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
    * `Bearer` or `X-CS-Verified-Session` assertion with the `openid` scope.
    */
   async function handleUserInfo(request: Request, env: D1AuthEnv): Promise<Response> {
+    const limited = await checkRateLimit(request, env, "/userinfo");
+    if (limited) return limited;
+
     const token = extractVerifiedSessionToken(request, { acceptAuthorizationBearer: true });
     if (!token) {
       return jsonResponse({ error: "invalid_token" }, 401, {
