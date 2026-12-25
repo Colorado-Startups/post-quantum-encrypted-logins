@@ -25,8 +25,8 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-4 | `packages/webauthn/`, `packages/totp/` | Done ([#6](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/6)) | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback), `ML-KEM-768` encrypted TOTP MFA & recovery codes (verified via Chrome DevTools virtual authenticator) |
 | PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
 | PQ-6 | `packages/federation/` | Done ([#11](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/11)) | Cross-origin `ML-DSA-65` verified-member assertions (`v2` + `v1` dual-verify, `kid` rotation) & optional minimal OIDC federation |
-| PQ-7 | `crates/pq-auth-native/` | Next (`P0`) | Native Rust auth core: `ML-DSA-65` verifier, PKCE `S256`, and RFC 8252 `127.0.0.1` loopback server |
-| PQ-8 | D1 & DO SQLite adapters | Planned (`P0`) | Cloudflare Durable Object SQLite storage adapter with full D1 parity |
+| PQ-7 | `crates/pq-auth-native/` | Done ([#44](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/44)) | Pure-Rust auth core: `ML-DSA-65` `v2` & OIDC verifier, PKCE `S256` (`Zeroizing<String>`), RFC 8252 `127.0.0.1` loopback server, and cross-language TS/Rust test vectors |
+| PQ-8 | D1 & DO SQLite adapters | Next (`P0`) | Cloudflare Durable Object SQLite storage adapter with full D1 parity |
 | PQ-9 | `crates/pq-auth-native/` | Planned (`P1`) | OS Keychain / Credential Manager secret store and zero-WebView Tauri 2 auth bridge |
 | PQ-10 | `crates/pq-auth-native/` | Planned (`P2`) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
 | PQ-11 | `packages/totp/` | Planned (`P1`) | TOTP MFA, recovery codes, and step-up auth HTTP handlers |
