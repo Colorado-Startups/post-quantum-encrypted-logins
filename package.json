@@ -16,6 +16,14 @@
     "./cloudflare-d1": {
       "types": "./dist/packages/cloudflare-d1/index.d.ts",
       "default": "./dist/packages/cloudflare-d1/index.js"
+    },
+    "./webauthn": {
+      "types": "./dist/packages/webauthn/index.d.ts",
+      "default": "./dist/packages/webauthn/index.js"
+    },
+    "./totp": {
+      "types": "./dist/packages/totp/index.d.ts",
+      "default": "./dist/packages/totp/index.js"
     }
   },
   "files": [

@@ -1,0 +1,273 @@
+/**
+ * Ready-to-mount Cloudflare Worker HTTP handlers for WebAuthn L3 passkey
+ * registration and authentication. Reuses `packages/cloudflare-d1/` CSRF,
+ * rate-limiting, session, and host-only cookie primitives.
+ */
+
+import {
+  buildRateLimitKey,
+  buildSessionCookieHeaders,
+  checkSameOriginCsrf,
+  createMemberSession,
+  isRateLimited,
+  jsonResponse,
+  jsonWithCookies,
+  readJsonBodyCapped,
+  readSessionMember,
+  SESSION_TTL_SECONDS,
+  toSafeMember,
+  type D1AuthEnv,
+  type MemberRow,
+} from "../cloudflare-d1/index.js";
+import { HOST_ONLY_COOKIES } from "../core/types.js";
+import {
+  createAuthenticationOptions,
+  createRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJson,
+  type RegistrationResponseJson,
+} from "./ceremony.js";
+import { isPostQuantumCoseAlg } from "./cose.js";
+import {
+  consumeWebAuthnChallenge,
+  createWebAuthnChallenge,
+  DEFAULT_CHALLENGE_TTL_SECONDS,
+  getPasskeyById,
+  listMemberPasskeys,
+  savePasskey,
+  updatePasskeySignCountAtomic,
+} from "./store.js";
+
+export interface WebAuthnHandlerOptions {
+  rpId: string;
+  rpName: string;
+  expectedOrigin: string;
+  routePrefix?: string | undefined;
+  requirePostQuantum?: boolean | undefined;
+  requireUserVerification?: boolean | undefined;
+  challengeTtlSeconds?: number | undefined;
+  sessionTtlSeconds?: number | undefined;
+  sessionCookieName?: string | undefined;
+  loggedInCookieName?: string | undefined;
+  secureCookies?: boolean | undefined;
+  now?: (() => Date) | undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
+  const prefix = (options.routePrefix ?? "/api/auth/passkey").replace(/\/+$/, "");
+  const challengeTtl = options.challengeTtlSeconds ?? DEFAULT_CHALLENGE_TTL_SECONDS;
+  const sessionTtl = options.sessionTtlSeconds ?? SESSION_TTL_SECONDS;
+  const sessionCookieName = options.sessionCookieName ?? HOST_ONLY_COOKIES.session;
+  const loggedInCookieName = options.loggedInCookieName ?? HOST_ONLY_COOKIES.loggedInHint;
+  const secureCookies = options.secureCookies ?? true;
+  const getNow = options.now ?? (() => new Date());
+
+  async function guardMutation(request: Request, env: D1AuthEnv, suffix: string): Promise<Response | null> {
+    if (!checkSameOriginCsrf(request)) return jsonResponse({ error: "forbidden" }, 403);
+    if (await isRateLimited(env.AUTH_RATE_LIMIT, buildRateLimitKey(request, `${prefix}${suffix}`))) {
+      return jsonResponse({ error: "rate-limit" }, 429, { "Retry-After": "60" });
+    }
+    return null;
+  }
+
+  async function handleRegisterOptions(request: Request, env: D1AuthEnv): Promise<Response> {
+    const blocked = await guardMutation(request, env, "/register/options");
+    if (blocked) return blocked;
+    const member = await readSessionMember(env.DB, request, {
+      now: getNow(),
+      cookieName: sessionCookieName,
+    });
+    if (!member) return jsonResponse({ error: "unauthorized" }, 401);
+
+    const existing = await listMemberPasskeys(env.DB, member.id);
+    const creation = createRegistrationOptions({
+      rpId: options.rpId,
+      rpName: options.rpName,
+      userId: member.id,
+      userName: member.email,
+      userDisplayName: member.display_name ?? member.email,
+      requirePostQuantum: options.requirePostQuantum,
+      userVerification: options.requireUserVerification ? "required" : "preferred",
+      excludeCredentialIds: existing.map((k) => k.credential_id),
+    });
+
+    await createWebAuthnChallenge(env.DB, {
+      challenge: creation.challenge,
+      memberId: member.id,
+      ceremony: "registration",
+      rpId: options.rpId,
+      expectedOrigin: options.expectedOrigin,
+      requirePostQuantum: options.requirePostQuantum,
+      ttlSeconds: challengeTtl,
+      now: getNow(),
+    });
+
+    return jsonResponse({ options: creation }, 200);
+  }
+
+  async function handleRegisterVerify(request: Request, env: D1AuthEnv): Promise<Response> {
+    const blocked = await guardMutation(request, env, "/register/verify");
+    if (blocked) return blocked;
+    const member = await readSessionMember(env.DB, request, {
+      now: getNow(),
+      cookieName: sessionCookieName,
+    });
+    if (!member) return jsonResponse({ error: "unauthorized" }, 401);
+
+    const body = await readJsonBodyCapped(request);
+    if (!body.ok || !isPlainObject(body.data)) return jsonResponse({ error: "invalid" }, 400);
+    const challenge = body.data["challenge"];
+    const response = body.data["response"];
+    const nickname = typeof body.data["nickname"] === "string" ? body.data["nickname"].slice(0, 64) : null;
+    if (typeof challenge !== "string" || !isPlainObject(response)) {
+      return jsonResponse({ error: "invalid" }, 400);
+    }
+
+    const challengeRow = await consumeWebAuthnChallenge(
+      env.DB,
+      challenge,
+      "registration",
+      getNow(),
+      member.id,
+    );
+    if (!challengeRow) {
+      return jsonResponse({ error: "invalid_challenge" }, 400);
+    }
+
+    const verified = await verifyRegistrationResponse({
+      response: response as unknown as RegistrationResponseJson,
+      expectedChallenge: challenge,
+      expectedOrigin: challengeRow.expected_origin,
+      expectedRpId: challengeRow.rp_id,
+      requireUserVerification: options.requireUserVerification,
+      requirePostQuantum: challengeRow.require_post_quantum === 1,
+    });
+    if (!verified.ok) return jsonResponse({ error: verified.code }, 400);
+
+    try {
+      await savePasskey(env.DB, {
+        credentialId: verified.credentialId,
+        memberId: member.id,
+        coseAlg: verified.coseAlg,
+        publicKeyCose: verified.publicKeyCose,
+        signCount: verified.signCount,
+        aaguid: verified.aaguid,
+        transports: verified.transports,
+        backupEligible: verified.backupEligible,
+        backupState: verified.backupState,
+        nickname,
+        now: getNow(),
+      });
+    } catch {
+      return jsonResponse({ error: "conflict" }, 409);
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        credential_id: verified.credentialId,
+        cose_alg: verified.coseAlg,
+        post_quantum: verified.isPostQuantum,
+      },
+      201,
+    );
+  }
+
+  async function handleAuthenticateOptions(request: Request, env: D1AuthEnv): Promise<Response> {
+    const blocked = await guardMutation(request, env, "/authenticate/options");
+    if (blocked) return blocked;
+
+    const reqOptions = createAuthenticationOptions({
+      rpId: options.rpId,
+      userVerification: options.requireUserVerification ? "required" : "preferred",
+    });
+
+    await createWebAuthnChallenge(env.DB, {
+      challenge: reqOptions.challenge,
+      memberId: null,
+      ceremony: "authentication",
+      rpId: options.rpId,
+      expectedOrigin: options.expectedOrigin,
+      requirePostQuantum: options.requirePostQuantum,
+      ttlSeconds: challengeTtl,
+      now: getNow(),
+    });
+
+    return jsonResponse({ options: reqOptions }, 200);
+  }
+
+  async function handleAuthenticateVerify(request: Request, env: D1AuthEnv): Promise<Response> {
+    const blocked = await guardMutation(request, env, "/authenticate/verify");
+    if (blocked) return blocked;
+
+    const body = await readJsonBodyCapped(request);
+    if (!body.ok || !isPlainObject(body.data)) return jsonResponse({ error: "invalid" }, 400);
+    const challenge = body.data["challenge"];
+    const response = body.data["response"];
+    if (typeof challenge !== "string" || !isPlainObject(response)) {
+      return jsonResponse({ error: "invalid" }, 400);
+    }
+
+    const challengeRow = await consumeWebAuthnChallenge(env.DB, challenge, "authentication", getNow());
+    if (!challengeRow) return jsonResponse({ error: "invalid_challenge" }, 400);
+
+    const credId = response["id"];
+    if (typeof credId !== "string" || credId.length === 0) {
+      return jsonResponse({ error: "invalid" }, 400);
+    }
+    const passkey = await getPasskeyById(env.DB, credId);
+    if (!passkey) return jsonResponse({ error: "invalid_credentials" }, 401);
+    if (challengeRow.require_post_quantum === 1 && !isPostQuantumCoseAlg(passkey.cose_alg)) {
+      return jsonResponse({ error: "POST_QUANTUM_REQUIRED" }, 401);
+    }
+
+    const verified = await verifyAuthenticationResponse({
+      response: response as unknown as AuthenticationResponseJson,
+      expectedChallenge: challenge,
+      expectedOrigin: challengeRow.expected_origin,
+      expectedRpId: challengeRow.rp_id,
+      storedPublicKeyCose: passkey.public_key_cose,
+      storedSignCount: passkey.sign_count,
+      requireUserVerification: options.requireUserVerification,
+    });
+    if (!verified.ok) return jsonResponse({ error: verified.code }, 401);
+
+    const updated = await updatePasskeySignCountAtomic(
+      env.DB,
+      passkey.credential_id,
+      verified.signCount,
+      verified.backupState,
+      getNow(),
+    );
+    if (!updated) return jsonResponse({ error: "SIGN_COUNT_REPLAY" }, 401);
+
+    const member = await env.DB.prepare("SELECT * FROM community_members WHERE id = ?")
+      .bind(passkey.member_id)
+      .first<MemberRow>();
+    if (!member) return jsonResponse({ error: "invalid_credentials" }, 401);
+
+    const session = await createMemberSession(env.DB, member.id, getNow(), sessionTtl);
+    return jsonWithCookies(
+      { ok: true, member: toSafeMember(member), cose_alg: passkey.cose_alg },
+      200,
+      buildSessionCookieHeaders(session.token, {
+        sessionCookieName,
+        loggedInCookieName,
+        maxAgeSeconds: sessionTtl,
+        secure: secureCookies,
+      }),
+    );
+  }
+
+  return {
+    handleRegisterOptions,
+    handleRegisterVerify,
+    handleAuthenticateOptions,
+    handleAuthenticateVerify,
+  };
+}
