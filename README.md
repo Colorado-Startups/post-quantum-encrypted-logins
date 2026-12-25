@@ -24,8 +24,8 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-3 | `packages/cloudflare-d1/` | Done ([#5](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/5)) | Join, magic-link, PBKDF2-SHA256 (`100,000` iter) + pepper password auth, host-only cookies, CSRF, rate limiting, append-only suppression ledger |
 | PQ-4 | `packages/webauthn/`, `packages/totp/` | Done ([#6](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/6)) | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback), `ML-KEM-768` encrypted TOTP MFA & recovery codes (verified via Chrome DevTools virtual authenticator) |
 | PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
-| PQ-6 | `packages/federation/` | Next | Cross-origin `ML-DSA-65` verified-member assertions (`v2`) & optional minimal OIDC federation |
-| PQ-7 | `crates/pq-auth-native/` | Planned | Rust / Tauri 2 native auth bridge (Mac, Windows, Linux, iOS Keychain / Credential Manager, zero WebView token exposure) |
+| PQ-6 | `packages/federation/` | Done (this PR) | Cross-origin `ML-DSA-65` verified-member assertions (`v2` + `v1` dual-verify, `kid` rotation) & optional minimal OIDC federation |
+| PQ-7 | `crates/pq-auth-native/` | Next | Rust / Tauri 2 native auth bridge (Mac, Windows, Linux, iOS Keychain / Credential Manager, zero WebView token exposure) |
 | PQ-8 | D1 & DO SQLite adapters | Planned | Durable Object SQLite storage parity adapter alongside D1 |
 
 ## Cloudflare Workers + D1 Quickstart
