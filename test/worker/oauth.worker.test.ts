@@ -954,4 +954,152 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
       consent_version: "2026-12-25",
     });
   });
+
+  it("awaits async onSendAuthEmail in handleComplete when ctx is omitted and uses waitUntil when supplied", async () => {
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      X_OAUTH_CLIENT_ID: "x-id",
+      X_OAUTH_CLIENT_SECRET: "x-sec",
+    };
+
+    const completed: string[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+        return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+      }
+      return new Response(
+        JSON.stringify({ data: { id: "x-await-1", name: "Await User", username: "awaituser" } }),
+      );
+    };
+
+    async function getPendingCookie(handlers: ReturnType<typeof createOAuthHandlers>): Promise<string> {
+      const start = await handlers.handleStart(
+        "x",
+        new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+        oauthEnv,
+      );
+      const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+      const cb = await handlers.handleCallback(
+        "x",
+        new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1&state=${encodeURIComponent(state)}`, {
+          headers: { Cookie: getSetCookiePair(start, OAUTH_STATE_COOKIE) },
+        }),
+        oauthEnv,
+      );
+      return getSetCookiePair(cb, OAUTH_PENDING_COOKIE);
+    }
+
+    const awaitHandlers = createOAuthHandlers({
+      fetchImpl,
+      onSendAuthEmail: async (dispatch) => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        completed.push(dispatch.email);
+      },
+    });
+    const pending1 = await getPendingCookie(awaitHandlers);
+    const res1 = await awaitHandlers.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pending1,
+        },
+        body: JSON.stringify({
+          email: "oauth-await@example.org",
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(res1.status).toBe(201);
+    expect(completed).toEqual(["oauth-await@example.org"]);
+
+    // Rejecting async callback without ctx is awaited and caught cleanly.
+    let rejectionFinished = false;
+    const rejectingHandlers = createOAuthHandlers({
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+        }
+        return new Response(
+          JSON.stringify({ data: { id: "x-await-2", name: "Reject User", username: "rejectuser" } }),
+        );
+      },
+      onSendAuthEmail: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        rejectionFinished = true;
+        throw new Error("smtp down");
+      },
+    });
+    const pending2 = await getPendingCookie(rejectingHandlers);
+    const res2 = await rejectingHandlers.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pending2,
+        },
+        body: JSON.stringify({
+          email: "oauth-reject@example.org",
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(res2.status).toBe(201);
+    expect(rejectionFinished).toBe(true);
+
+    // With ctx, handleComplete schedules via waitUntil and returns before deferred resolution.
+    let releaseDeferred!: () => void;
+    let deferredResolved = false;
+    const waited: Promise<unknown>[] = [];
+    const deferredHandlers = createOAuthHandlers({
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+        }
+        return new Response(
+          JSON.stringify({ data: { id: "x-await-3", name: "Deferred User", username: "defuser" } }),
+        );
+      },
+      onSendAuthEmail: async () => {
+        await new Promise<void>((resolve) => {
+          releaseDeferred = resolve;
+        });
+        deferredResolved = true;
+      },
+    });
+    const pending3 = await getPendingCookie(deferredHandlers);
+    const res3 = await deferredHandlers.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pending3,
+        },
+        body: JSON.stringify({
+          email: "oauth-ctx@example.org",
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+      { waitUntil: (p) => { waited.push(p); } },
+    );
+    expect(res3.status).toBe(201);
+    expect(waited).toHaveLength(1);
+    expect(deferredResolved).toBe(false);
+    releaseDeferred();
+    await Promise.all(waited);
+    expect(deferredResolved).toBe(true);
+  });
 });
