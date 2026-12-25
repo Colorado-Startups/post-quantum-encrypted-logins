@@ -467,104 +467,143 @@ export async function verifyAuthTokenAndCreateSession(
     }
   | { ok: false; code: "invalid_token" }
 > {
+  const rawTokenOk = Boolean(rawToken && rawToken.length >= 16 && rawToken.length <= 256);
+  if (!rawTokenOk) {
+    return { ok: false, code: "invalid_token" };
+  }
   const now = options?.now ?? new Date();
   const nowIso = now.toISOString();
-  const purposes: readonly ("verify_email" | "magic_login")[] = options?.purpose
-    ? [options.purpose]
-    : ["verify_email", "magic_login"];
+  const tokenHash = await sha256Hex(rawToken);
+  const sessionToken = generateOpaqueToken(32);
+  const sessionTokenHash = await sha256Hex(sessionToken);
+  const sessionExpiresAt = new Date(
+    now.getTime() + (options?.sessionTtlSeconds ?? SESSION_TTL_SECONDS) * 1000,
+  ).toISOString();
+  const [p1, p2]: readonly ["verify_email" | "magic_login", "verify_email" | "magic_login"] =
+    options?.purpose ? [options.purpose, options.purpose] : ["verify_email", "magic_login"];
 
-  let consumed: { memberId: string } | null = null;
-  let matchedPurpose: "verify_email" | "magic_login" | null = null;
-  for (const purpose of purposes) {
-    consumed = await consumeAuthToken(db, rawToken, purpose, now);
-    if (consumed) {
-      matchedPurpose = purpose;
-      break;
-    }
-  }
-  if (!consumed || !matchedPurpose) {
-    return { ok: false, code: "invalid_token" };
-  }
-
-  const revokePreVerificationSessions = db
-    .prepare(
-      `DELETE FROM member_sessions
-       WHERE member_id = ?
-         AND EXISTS (
-           SELECT 1 FROM community_members
-           WHERE id = ? AND email_verified_at IS NULL
+  // Single atomic batch: every mutation is gated on the unconsumed, unexpired token,
+  // and token consumption runs last so concurrent resets and replays fail closed.
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_sessions
+         WHERE member_id IN (
+           SELECT t.member_id
+           FROM member_auth_tokens t
+           INNER JOIN community_members m ON m.id = t.member_id
+           WHERE t.token_hash = ?
+             AND t.purpose IN (?, ?)
+             AND t.consumed_at IS NULL
+             AND t.expires_at > ?
+             AND m.email_verified_at IS NULL
          )`,
-    )
-    .bind(consumed.memberId, consumed.memberId);
+      )
+      .bind(tokenHash, p1, p2, nowIso),
+    db
+      .prepare(
+        `DELETE FROM member_oauth_identities
+         WHERE email_verified = 0
+           AND member_id IN (
+             SELECT t.member_id
+             FROM member_auth_tokens t
+             INNER JOIN community_members m ON m.id = t.member_id
+             WHERE t.token_hash = ?
+               AND t.purpose = 'magic_login'
+               AND t.purpose IN (?, ?)
+               AND t.consumed_at IS NULL
+               AND t.expires_at > ?
+               AND m.email_verified_at IS NULL
+           )`,
+      )
+      .bind(tokenHash, p1, p2, nowIso),
+    db
+      .prepare(
+        `DELETE FROM member_auth_tokens
+         WHERE purpose = 'verify_email'
+           AND consumed_at IS NULL
+           AND token_hash != ?
+           AND member_id IN (
+             SELECT t.member_id
+             FROM member_auth_tokens t
+             INNER JOIN community_members m ON m.id = t.member_id
+             WHERE t.token_hash = ?
+               AND t.purpose = 'magic_login'
+               AND t.purpose IN (?, ?)
+               AND t.consumed_at IS NULL
+               AND t.expires_at > ?
+               AND m.email_verified_at IS NULL
+           )`,
+      )
+      .bind(tokenHash, tokenHash, p1, p2, nowIso),
+    db
+      .prepare(
+        `UPDATE community_members
+         SET password_hash = CASE
+               WHEN email_verified_at IS NULL AND EXISTS (
+                 SELECT 1 FROM member_auth_tokens t
+                 WHERE t.token_hash = ?
+                   AND t.member_id = community_members.id
+                   AND t.purpose = 'magic_login'
+                   AND t.purpose IN (?, ?)
+                   AND t.consumed_at IS NULL
+                   AND t.expires_at > ?
+               ) THEN NULL
+               ELSE password_hash
+             END,
+             email_verified_at = COALESCE(email_verified_at, ?),
+             last_login_at = ?,
+             updated_at = ?
+         WHERE id IN (
+           SELECT member_id FROM member_auth_tokens
+           WHERE token_hash = ?
+             AND purpose IN (?, ?)
+             AND consumed_at IS NULL
+             AND expires_at > ?
+         )
+         RETURNING *`,
+      )
+      .bind(tokenHash, p1, p2, nowIso, nowIso, nowIso, nowIso, tokenHash, p1, p2, nowIso),
+    db
+      .prepare(
+        `INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at)
+         SELECT ?, t.member_id, ?, ?, ?
+         FROM member_auth_tokens t
+         INNER JOIN community_members m ON m.id = t.member_id
+         WHERE t.token_hash = ?
+           AND t.purpose IN (?, ?)
+           AND t.consumed_at IS NULL
+           AND t.expires_at > ?`,
+      )
+      .bind(sessionTokenHash, nowIso, sessionExpiresAt, nowIso, tokenHash, p1, p2, nowIso),
+    db
+      .prepare(
+        `UPDATE member_auth_tokens
+         SET consumed_at = ?
+         WHERE token_hash = ?
+           AND purpose IN (?, ?)
+           AND consumed_at IS NULL
+           AND expires_at > ?
+         RETURNING member_id, purpose`,
+      )
+      .bind(nowIso, tokenHash, p1, p2, nowIso),
+  ]);
 
-  const statements =
-    matchedPurpose === "magic_login"
-      ? [
-          revokePreVerificationSessions,
-          db
-            .prepare(
-              `DELETE FROM member_oauth_identities
-               WHERE member_id = ? AND email_verified = 0
-                 AND EXISTS (
-                   SELECT 1 FROM community_members
-                   WHERE id = ? AND email_verified_at IS NULL
-                 )`,
-            )
-            .bind(consumed.memberId, consumed.memberId),
-          db
-            .prepare(
-              `DELETE FROM member_auth_tokens
-               WHERE member_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL
-                 AND EXISTS (
-                   SELECT 1 FROM community_members
-                   WHERE id = ? AND email_verified_at IS NULL
-                 )`,
-            )
-            .bind(consumed.memberId, consumed.memberId),
-          db
-            .prepare(
-              `UPDATE community_members
-               SET password_hash = CASE WHEN email_verified_at IS NULL THEN NULL ELSE password_hash END,
-                   email_verified_at = COALESCE(email_verified_at, ?),
-                   last_login_at = ?,
-                   updated_at = ?
-               WHERE id = ?
-               RETURNING *`,
-            )
-            .bind(nowIso, nowIso, nowIso, consumed.memberId),
-        ]
-      : [
-          revokePreVerificationSessions,
-          db
-            .prepare(
-              `UPDATE community_members
-               SET email_verified_at = COALESCE(email_verified_at, ?),
-                   last_login_at = ?,
-                   updated_at = ?
-               WHERE id = ?
-               RETURNING *`,
-            )
-            .bind(nowIso, nowIso, nowIso, consumed.memberId),
-        ];
-
-  const results = await db.batch<MemberRow>(statements);
-  const member = results[results.length - 1]?.results?.[0] ?? null;
-  if (!member) {
+  const member = (results[3]?.results?.[0] as MemberRow | undefined) ?? null;
+  const sessionInserted = (results[4]?.meta.changes ?? 0) > 0;
+  const consumedRow =
+    (results[5]?.results?.[0] as { member_id: string; purpose: "verify_email" | "magic_login" } | undefined) ??
+    null;
+  if (!member || !sessionInserted || !consumedRow) {
     return { ok: false, code: "invalid_token" };
   }
 
-  const session = await createMemberSession(
-    db,
-    member.id,
-    now,
-    options?.sessionTtlSeconds ?? SESSION_TTL_SECONDS,
-  );
   return {
     ok: true,
-    purpose: matchedPurpose,
+    purpose: consumedRow.purpose,
     member: toSafeMember(member),
-    sessionToken: session.token,
-    sessionExpiresAt: session.expiresAt,
+    sessionToken,
+    sessionExpiresAt,
   };
 }
 
@@ -625,43 +664,96 @@ export async function confirmPasswordReset(
   if (!pepper) {
     throw new Error("PASSWORD_PEPPER is required");
   }
-  const now = options?.now ?? new Date();
-  const nowIso = now.toISOString();
-  // Hash BEFORE consuming the token so a pepper/crypto error never burns it.
-  const passwordHash = await hashPassword(newPassword, pepper);
-  const consumed = await consumeAuthToken(db, rawToken, "password_reset", now);
-  if (!consumed) {
+  if (!rawToken || rawToken.length < 16 || rawToken.length > 256) {
     return { ok: false, code: "invalid_token" };
   }
+  const now = options?.now ?? new Date();
+  const nowIso = now.toISOString();
+  // Hash and digest BEFORE touching D1 so a pepper/crypto error never burns the token.
+  const passwordHash = await hashPassword(newPassword, pepper);
+  const tokenHash = await sha256Hex(rawToken);
 
+  // Single atomic batch: every mutation is gated on the unconsumed, unexpired token,
+  // and token consumption runs last so concurrent resets fail closed without overwrites.
   const results = await db.batch([
     db
       .prepare(
         `DELETE FROM member_oauth_identities
-         WHERE member_id = ? AND email_verified = 0
-           AND EXISTS (
-             SELECT 1 FROM community_members
-             WHERE id = ? AND email_verified_at IS NULL
+         WHERE email_verified = 0
+           AND member_id IN (
+             SELECT m.id
+             FROM community_members m
+             INNER JOIN member_auth_tokens t ON t.member_id = m.id
+             WHERE t.token_hash = ?
+               AND t.purpose = 'password_reset'
+               AND t.consumed_at IS NULL
+               AND t.expires_at > ?
+               AND m.email_verified_at IS NULL
            )`,
       )
-      .bind(consumed.memberId, consumed.memberId),
+      .bind(tokenHash, nowIso),
     db
       .prepare(
         `UPDATE community_members
          SET password_hash = ?,
              email_verified_at = COALESCE(email_verified_at, ?),
              updated_at = ?
-         WHERE id = ?`,
+         WHERE id IN (
+           SELECT member_id FROM member_auth_tokens
+           WHERE token_hash = ?
+             AND purpose = 'password_reset'
+             AND consumed_at IS NULL
+             AND expires_at > ?
+         )`,
       )
-      .bind(passwordHash, nowIso, nowIso, consumed.memberId),
+      .bind(passwordHash, nowIso, nowIso, tokenHash, nowIso),
     db
-      .prepare("DELETE FROM member_auth_tokens WHERE member_id = ? AND consumed_at IS NULL")
-      .bind(consumed.memberId),
-    db.prepare("DELETE FROM member_sessions WHERE member_id = ?").bind(consumed.memberId),
+      .prepare(
+        `DELETE FROM member_sessions
+         WHERE member_id IN (
+           SELECT member_id FROM member_auth_tokens
+           WHERE token_hash = ?
+             AND purpose = 'password_reset'
+             AND consumed_at IS NULL
+             AND expires_at > ?
+         )`,
+      )
+      .bind(tokenHash, nowIso),
+    db
+      .prepare(
+        `DELETE FROM member_auth_tokens
+         WHERE token_hash != ?
+           AND consumed_at IS NULL
+           AND member_id IN (
+             SELECT member_id FROM member_auth_tokens
+             WHERE token_hash = ?
+               AND purpose = 'password_reset'
+               AND consumed_at IS NULL
+               AND expires_at > ?
+           )`,
+      )
+      .bind(tokenHash, tokenHash, nowIso),
+    db
+      .prepare(
+        `UPDATE member_auth_tokens
+         SET consumed_at = ?
+         WHERE token_hash = ?
+           AND purpose = 'password_reset'
+           AND consumed_at IS NULL
+           AND expires_at > ?
+         RETURNING member_id`,
+      )
+      .bind(nowIso, tokenHash, nowIso),
   ]);
 
-  const sessionsRevoked = results[3]?.meta.changes ?? 0;
-  return { ok: true, memberId: consumed.memberId, sessionsRevoked };
+  const updatedMember = (results[1]?.meta.changes ?? 0) > 0;
+  const consumedRow = (results[4]?.results?.[0] as { member_id: string } | undefined) ?? null;
+  if (!updatedMember || !consumedRow) {
+    return { ok: false, code: "invalid_token" };
+  }
+
+  const sessionsRevoked = results[2]?.meta.changes ?? 0;
+  return { ok: true, memberId: consumedRow.member_id, sessionsRevoked };
 }
 
 /**

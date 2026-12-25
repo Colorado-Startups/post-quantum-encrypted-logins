@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   MAX_JOIN_QUESTS,
+  authenticateWithPassword,
   confirmPasswordReset,
   createD1AuthHandlers,
   createMemberSession,
@@ -10,9 +11,15 @@ import {
   deleteMemberPreservingSuppression,
   hashEmailForSuppression,
   isEmailSuppressed,
+  readSessionMember,
   recordEmailSuppression,
+  requestMagicLink,
+  requestPasswordReset,
+  verifyAuthTokenAndCreateSession,
   type AuthEmailDispatch,
   type D1AuthEnv,
+  type D1LikeDatabase,
+  type D1LikePreparedStatement,
 } from "../../packages/cloudflare-d1/index.js";
 
 const ORIGIN = "https://auth.example.org";
@@ -586,5 +593,182 @@ describe("PQ-3 cloudflare-d1 workerd + D1 integration", () => {
         )
       ).status,
     ).toBe(200);
+  });
+
+  it("closes concurrent password-reset, in-flight email sign-in, and fixed-clock replay races atomically", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const handlers = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const passInit = "init-test-pass-0";
+    const passOne = "reset-test-pass-1";
+    const passTwo = "reset-test-pass-2";
+
+    await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", {
+        email: "race@example.org",
+        password: passInit,
+      }),
+      authEnv,
+    );
+    await handlers.handleVerify(
+      makeJsonPost("/api/auth/verify", { token: sent[0]!.token, purpose: "verify_email" }),
+      authEnv,
+    );
+
+    const memberRow = await env.DB.prepare("SELECT id FROM community_members WHERE email = ?")
+      .bind("race@example.org")
+      .first<{ id: string }>();
+    const memberId = memberRow!.id;
+
+    // Helper: wrap DB to interleave a callback right before or after batch().
+    function withBatchHook(opts: {
+      beforeBatch?: () => Promise<void>;
+      afterBatch?: () => Promise<void>;
+    }): D1LikeDatabase {
+      let firedBefore = false;
+      let firedAfter = false;
+      return {
+        prepare: (query) => env.DB.prepare(query),
+        batch: async <T = unknown>(statements: D1LikePreparedStatement[]) => {
+          if (!firedBefore && opts.beforeBatch) {
+            firedBefore = true;
+            await opts.beforeBatch();
+          }
+          const res = await env.DB.batch<T>(statements);
+          if (!firedAfter && opts.afterBatch) {
+            firedAfter = true;
+            await opts.afterBatch();
+          }
+          return res;
+        },
+      };
+    }
+
+    // Race 1a (deterministic): reset B completes right before reset A's batch runs.
+    const r1 = await requestPasswordReset(env.DB, "race@example.org");
+    const r2 = await requestPasswordReset(env.DB, "race@example.org");
+    expect(r1.issued && r2.issued).toBe(true);
+    if (!r1.issued || !r2.issued) throw new Error("Expected reset tokens");
+
+    const dbBeforeResetA = withBatchHook({
+      beforeBatch: async () => {
+        const win = await confirmPasswordReset(env.DB, r2.token, passTwo, TEST_PEPPER);
+        expect(win.ok).toBe(true);
+      },
+    });
+    const resetARes = await confirmPasswordReset(dbBeforeResetA, r1.token, passOne, TEST_PEPPER);
+    expect(resetARes).toEqual({ ok: false, code: "invalid_token" });
+    expect((await authenticateWithPassword(env.DB, "race@example.org", passTwo, TEST_PEPPER)).ok).toBe(true);
+    expect((await authenticateWithPassword(env.DB, "race@example.org", passOne, TEST_PEPPER)).ok).toBe(false);
+
+    // Race 1b (concurrent Promise.all): exactly one reset succeeds and only its password works.
+    const r3 = await requestPasswordReset(env.DB, "race@example.org");
+    const r4 = await requestPasswordReset(env.DB, "race@example.org");
+    if (!r3.issued || !r4.issued) throw new Error("Expected reset tokens");
+    const [res3, res4] = await Promise.all([
+      confirmPasswordReset(env.DB, r3.token, passOne, TEST_PEPPER),
+      confirmPasswordReset(env.DB, r4.token, passTwo, TEST_PEPPER),
+    ]);
+    expect([res3.ok, res4.ok].filter(Boolean)).toHaveLength(1);
+    const winnerPass = res3.ok ? passOne : passTwo;
+    const loserPass = res3.ok ? passTwo : passOne;
+    expect((await authenticateWithPassword(env.DB, "race@example.org", winnerPass, TEST_PEPPER)).ok).toBe(true);
+    expect((await authenticateWithPassword(env.DB, "race@example.org", loserPass, TEST_PEPPER)).ok).toBe(false);
+
+    // Race 2a (deterministic): password reset completes right before magic_login batch runs.
+    await env.DB.prepare("DELETE FROM member_sessions WHERE member_id = ?").bind(memberId).run();
+    const magic1 = await requestMagicLink(env.DB, "race@example.org");
+    const r5 = await requestPasswordReset(env.DB, "race@example.org");
+    if (!magic1.issued || !r5.issued) throw new Error("Expected tokens");
+    const dbResetBeforeMagic = withBatchHook({
+      beforeBatch: async () => {
+        const won = await confirmPasswordReset(env.DB, r5.token, passOne, TEST_PEPPER);
+        expect(won.ok).toBe(true);
+      },
+    });
+    const staleMagic = await verifyAuthTokenAndCreateSession(dbResetBeforeMagic, magic1.token, {
+      purpose: "magic_login",
+    });
+    expect(staleMagic).toEqual({ ok: false, code: "invalid_token" });
+    const count2a = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM member_sessions WHERE member_id = ?")
+      .bind(memberId)
+      .first<{ cnt: number }>();
+    expect(count2a?.cnt).toBe(0);
+
+    // Race 2b (deterministic): password reset completes right after magic_login batch runs.
+    const magic2 = await requestMagicLink(env.DB, "race@example.org");
+    const r6 = await requestPasswordReset(env.DB, "race@example.org");
+    if (!magic2.issued || !r6.issued) throw new Error("Expected tokens");
+    const dbResetAfterMagic = withBatchHook({
+      afterBatch: async () => {
+        const won = await confirmPasswordReset(env.DB, r6.token, passTwo, TEST_PEPPER);
+        expect(won.ok).toBe(true);
+      },
+    });
+    const magicThenWiped = await verifyAuthTokenAndCreateSession(dbResetAfterMagic, magic2.token, {
+      purpose: "magic_login",
+    });
+    expect(magicThenWiped.ok).toBe(true);
+    const count2b = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM member_sessions WHERE member_id = ?")
+      .bind(memberId)
+      .first<{ cnt: number }>();
+    expect(count2b?.cnt).toBe(0);
+    if (magicThenWiped.ok) {
+      expect(
+        await readSessionMember(
+          env.DB,
+          new Request(`${ORIGIN}/api/auth/me`, {
+            headers: { Cookie: `cs_session=${magicThenWiped.sessionToken}` },
+          }),
+        ),
+      ).toBeNull();
+    }
+
+    // Race 2c (concurrent Promise.all): reset wins and leaves zero surviving sessions.
+    const magic3 = await requestMagicLink(env.DB, "race@example.org");
+    const r7 = await requestPasswordReset(env.DB, "race@example.org");
+    if (!magic3.issued || !r7.issued) throw new Error("Expected tokens");
+    const [, concurrentReset] = await Promise.all([
+      verifyAuthTokenAndCreateSession(env.DB, magic3.token, { purpose: "magic_login" }),
+      confirmPasswordReset(env.DB, r7.token, passOne, TEST_PEPPER),
+    ]);
+    expect(concurrentReset.ok).toBe(true);
+    const count2c = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM member_sessions WHERE member_id = ?")
+      .bind(memberId)
+      .first<{ cnt: number }>();
+    expect(count2c?.cnt).toBe(0);
+
+    // Fixed-clock replay check: replaying consumed password_reset or magic_login at same now fails closed.
+    const fixedNow = new Date("2026-12-25T20:00:00Z");
+    const rFixed = await requestPasswordReset(env.DB, "race@example.org", { now: fixedNow });
+    if (!rFixed.issued) throw new Error("Expected reset token");
+    expect(
+      (await confirmPasswordReset(env.DB, rFixed.token, passTwo, TEST_PEPPER, { now: fixedNow })).ok,
+    ).toBe(true);
+    expect(
+      await confirmPasswordReset(env.DB, rFixed.token, passOne, TEST_PEPPER, { now: fixedNow }),
+    ).toEqual({ ok: false, code: "invalid_token" });
+    expect((await authenticateWithPassword(env.DB, "race@example.org", passTwo, TEST_PEPPER)).ok).toBe(true);
+
+    const mFixed = await requestMagicLink(env.DB, "race@example.org", { now: fixedNow });
+    if (!mFixed.issued) throw new Error("Expected magic token");
+    expect(
+      (
+        await verifyAuthTokenAndCreateSession(env.DB, mFixed.token, {
+          purpose: "magic_login",
+          now: fixedNow,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      await verifyAuthTokenAndCreateSession(env.DB, mFixed.token, {
+        purpose: "magic_login",
+        now: fixedNow,
+      }),
+    ).toEqual({ ok: false, code: "invalid_token" });
   });
 });
