@@ -47,6 +47,7 @@ export {
 export {
   DEFAULT_CHALLENGE_TTL_SECONDS,
   MFA_D1_TABLES,
+  MFA_SCHEMA_STATEMENTS,
   consumeWebAuthnChallenge,
   createWebAuthnChallenge,
   deletePasskey,

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -7,6 +9,7 @@ import {
   PQ_ALGORITHMS,
   REQUIRED_WRANGLER_COMPATIBILITY_FLAG,
 } from "../../packages/core/index.js";
+import { MFA_D1_TABLES, MFA_SCHEMA_STATEMENTS } from "../../packages/webauthn/index.js";
 
 describe("architecture contracts", () => {
   it("exports the expected post-quantum algorithm identifiers", () => {
@@ -42,5 +45,39 @@ describe("architecture contracts", () => {
   it("declares host-only session cookie names", () => {
     expect(HOST_ONLY_COOKIES.session).toBe("cs_session");
     expect(HOST_ONLY_COOKIES.loggedInHint).toBe("cs_logged_in");
+  });
+
+  it("ships dist/ and migrations/ in package.json files allowlist", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+      files: string[];
+    };
+    expect(pkg.files).toContain("dist/");
+    expect(pkg.files).toContain("migrations/");
+  });
+
+  it("exports MFA_SCHEMA_STATEMENTS matching migrations/0002_webauthn_totp.sql", () => {
+    const normalize = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const rawSql = readFileSync(
+      new URL("../../migrations/0002_webauthn_totp.sql", import.meta.url),
+      "utf8",
+    );
+    const migrationStatements = rawSql
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("--"))
+      .join("\n")
+      .split(";")
+      .map(normalize)
+      .filter((stmt) => stmt.length > 0);
+
+    expect(MFA_SCHEMA_STATEMENTS).toHaveLength(8);
+    expect(MFA_SCHEMA_STATEMENTS.map(normalize)).toEqual(migrationStatements);
+
+    const combined = MFA_SCHEMA_STATEMENTS.join("\n");
+    for (const table of MFA_D1_TABLES) {
+      expect(combined).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+    }
+    for (const isolated of ISOLATED_TENANT_TABLES) {
+      expect(combined).not.toContain(isolated);
+    }
   });
 });
