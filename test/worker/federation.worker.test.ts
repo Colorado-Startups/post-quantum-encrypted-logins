@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   createD1AuthHandlers,
   createMemoryRateLimiter,
+  createMemberSession,
   type AuthEmailDispatch,
   type D1AuthEnv,
 } from "../../packages/cloudflare-d1/index.js";
@@ -527,5 +528,207 @@ describe("federation IdP & companion end-to-end (workerd + D1)", () => {
     expect(rows.results).toEqual([
       { id: "fw_isolated_1", email: "founder-only@example.org", status: "waitlisted" },
     ]);
+  });
+
+  it("handles trailing-slash issuer, session auth_time, per-client unverified email, 17+ audiences, and >32 scopes", async () => {
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const slashIssuer = "https://auth.example.org/";
+    const loginTime = new Date("2026-12-25T09:00:00Z");
+    const authorizeTime = new Date("2026-12-25T15:00:00Z");
+
+    const { memberId } = await createVerifiedMember("timing@example.org", d1Env, "Tim Berners-Lee");
+    const oldSession = await createMemberSession(env.DB, memberId, loginTime, 86_400);
+    const oldCookie = `cs_session=${oldSession.token}`;
+
+    // Also create an unverified member directly in community_members with a session
+    await env.DB.prepare(
+      "INSERT INTO community_members (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    )
+      .bind("unv_member_1", "unverified@example.org", loginTime.toISOString(), loginTime.toISOString())
+      .run();
+    const unvSession = await createMemberSession(env.DB, "unv_member_1", loginTime, 86_400);
+    const unvCookie = `cs_session=${unvSession.token}`;
+
+    const kp = await generateMlDsa65KeyPair(true);
+    const { privateKey: pKey, publicKey: pubKey } = kp;
+    const keyring = createFederationSigningKeyring({
+      active: { kid: "edge-k1", privateKey: pKey, publicKey: pubKey },
+    });
+    const extraScopes = Array.from({ length: 34 }, (_, i) => `app:s${i}`);
+    const manyClients = Array.from({ length: 17 }, (_, i) => ({
+      clientId: `many-client-${i}`,
+      redirectUris: [`https://c${i}.example.org/cb`],
+    }));
+
+    const idp = createFederationIdpHandlers({
+      issuer: slashIssuer,
+      keyring,
+      allowedAudiences: [COMPANION_ORIGIN],
+      scopesSupported: ["openid", "email", "profile", ...extraScopes],
+      now: () => authorizeTime,
+      clients: [
+        ...manyClients,
+        {
+          clientId: "unv-allowed-client",
+          redirectUris: [`${COMPANION_ORIGIN}/unv/cb`],
+          requireEmailVerified: false,
+        },
+        {
+          clientId: "default-strict-client",
+          redirectUris: [`${COMPANION_ORIGIN}/strict/cb`],
+        },
+      ],
+    });
+
+    // 1) Trailing-slash issuer preserved verbatim; endpoint URLs avoid double slash
+    const disc = (await idp.handleOpenIdConfiguration().json()) as {
+      issuer: string;
+      authorization_endpoint: string;
+      jwks_uri: string;
+    };
+    expect(disc.issuer).toBe(slashIssuer);
+    expect(disc.authorization_endpoint).toBe("https://auth.example.org/api/federation/authorize");
+    expect(disc.jwks_uri).toBe("https://auth.example.org/.well-known/jwks.json");
+
+    // 2) >32 scopes rejected with 400 invalid_scope on /assertion and /authorize
+    const tooManyAssert = await idp.handleIssueAssertion(
+      postJson(
+        "/api/federation/assertion",
+        { audience: COMPANION_ORIGIN, scopes: extraScopes },
+        oldCookie,
+      ),
+      d1Env,
+    );
+    expect(tooManyAssert.status).toBe(400);
+
+    const pkceBig = await createPkce();
+    const tooManyAuth = await idp.handleAuthorize(
+      postJson(
+        "/api/federation/authorize",
+        {
+          client_id: "many-client-0",
+          redirect_uri: "https://c0.example.org/cb",
+          code_challenge: pkceBig.codeChallenge,
+          code_challenge_method: "S256",
+          scope: ["openid", ...extraScopes].join(" "),
+        },
+        oldCookie,
+      ),
+      d1Env,
+    );
+    expect(tooManyAuth.status).toBe(400);
+
+    // 3) auth_time reflects session creation time (09:00), not authorize time (15:00); 17+ audiences work on /userinfo
+    const pkceMany = await createPkce();
+    const authMany = await idp.handleAuthorize(
+      postJson(
+        "/api/federation/authorize",
+        {
+          client_id: "many-client-0",
+          redirect_uri: "https://c0.example.org/cb",
+          code_challenge: pkceMany.codeChallenge,
+          code_challenge_method: "S256",
+          scope: "openid email",
+        },
+        oldCookie,
+      ),
+      d1Env,
+    );
+    expect(authMany.status).toBe(200);
+    const codeMany = ((await authMany.json()) as { code: string }).code;
+    const tokMany = (await (
+      await idp.handleToken(
+        postJson("/api/federation/token", {
+          grant_type: "authorization_code",
+          client_id: "many-client-0",
+          code: codeMany,
+          redirect_uri: "https://c0.example.org/cb",
+          code_verifier: pkceMany.codeVerifier,
+        }),
+        d1Env,
+      )
+    ).json()) as { access_token: string; id_token: string };
+
+    const verifier = createRemoteJwksVerifier({
+      jwksUrl: "https://auth.example.org/.well-known/jwks.json",
+      fetchImpl: async () => await idp.handleJwks(),
+    });
+    const idv = await verifier.verifyIdToken(tokMany.id_token, {
+      expectedIss: slashIssuer,
+      expectedAud: "many-client-0",
+      nowSeconds: Math.floor(authorizeTime.getTime() / 1000),
+    });
+    expect(idv.ok).toBe(true);
+    if (idv.ok) {
+      expect(idv.claims.iss).toBe(slashIssuer);
+      expect(idv.claims.auth_time).toBe(Math.floor(loginTime.getTime() / 1000));
+    }
+
+    const uiMany = await idp.handleUserInfo(
+      new Request(`${ISSUER}/api/federation/userinfo`, {
+        headers: { Authorization: `Bearer ${tokMany.access_token}` },
+      }),
+      d1Env,
+    );
+    expect(uiMany.status).toBe(200);
+
+    // 4) Unverified member works end-to-end for requireEmailVerified: false client, rejected for default client
+    const pkceUnv = await createPkce();
+    const authStrict = await idp.handleAuthorize(
+      postJson(
+        "/api/federation/authorize",
+        {
+          client_id: "default-strict-client",
+          redirect_uri: `${COMPANION_ORIGIN}/strict/cb`,
+          code_challenge: pkceUnv.codeChallenge,
+          code_challenge_method: "S256",
+          scope: "openid email",
+        },
+        unvCookie,
+      ),
+      d1Env,
+    );
+    expect(authStrict.status).toBe(403);
+
+    const authUnv = await idp.handleAuthorize(
+      postJson(
+        "/api/federation/authorize",
+        {
+          client_id: "unv-allowed-client",
+          redirect_uri: `${COMPANION_ORIGIN}/unv/cb`,
+          code_challenge: pkceUnv.codeChallenge,
+          code_challenge_method: "S256",
+          scope: "openid email",
+        },
+        unvCookie,
+      ),
+      d1Env,
+    );
+    expect(authUnv.status).toBe(200);
+    const codeUnv = ((await authUnv.json()) as { code: string }).code;
+    const tokUnvRes = await idp.handleToken(
+      postJson("/api/federation/token", {
+        grant_type: "authorization_code",
+        client_id: "unv-allowed-client",
+        code: codeUnv,
+        redirect_uri: `${COMPANION_ORIGIN}/unv/cb`,
+        code_verifier: pkceUnv.codeVerifier,
+      }),
+      d1Env,
+    );
+    expect(tokUnvRes.status).toBe(200);
+    const tokUnv = (await tokUnvRes.json()) as { access_token: string };
+    const uiUnv = await idp.handleUserInfo(
+      new Request(`${ISSUER}/api/federation/userinfo`, {
+        headers: { Authorization: `Bearer ${tokUnv.access_token}` },
+      }),
+      d1Env,
+    );
+    expect(uiUnv.status).toBe(200);
+    expect(await uiUnv.json()).toEqual({
+      sub: "unv_member_1",
+      email: "unverified@example.org",
+      email_verified: false,
+    });
   });
 });

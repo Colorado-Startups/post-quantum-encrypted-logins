@@ -29,7 +29,7 @@ import {
   type VerifyIdTokenResult,
 } from "./oidc.js";
 
-export const MAX_FEDERATION_JWKS_BYTES = 64 * 1024;
+export const MAX_FEDERATION_JWKS_BYTES = 128 * 1024;
 export const MAX_FEDERATION_JWKS_KEYS = 32;
 export const DEFAULT_JWKS_FETCH_TIMEOUT_MS = 10_000;
 export const DEFAULT_JWKS_CACHE_TTL_MS = 5 * 60_000;
@@ -42,6 +42,7 @@ const JWKS_USER_AGENT =
   "post-quantum-encrypted-logins (+https://github.com/Colorado-Startups/post-quantum-encrypted-logins)";
 const EC_COORD_BYTES = 32;
 
+const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface MlDsa65PublicJwk {
@@ -210,6 +211,10 @@ export async function buildFederationJwks(input: {
 
   if (keys.length > MAX_FEDERATION_JWKS_KEYS) {
     throw new Error(`JWKS exceeds maximum key count (${MAX_FEDERATION_JWKS_KEYS})`);
+  }
+  const serializedBytes = textEncoder.encode(JSON.stringify({ keys })).byteLength;
+  if (serializedBytes > MAX_FEDERATION_JWKS_BYTES) {
+    throw new Error(`JWKS exceeds maximum serialized size (${MAX_FEDERATION_JWKS_BYTES} bytes)`);
   }
 
   return { keys };
@@ -466,8 +471,13 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
     };
   }
 
-  function canRefreshForUnknownKid(): boolean {
-    return nowMs() - lastAttemptAtMs >= minRefreshIntervalMs;
+  async function getKeyringAfterUnknownKid(
+    previous: FederationCombinedKeyring,
+  ): Promise<FederationCombinedKeyring | null> {
+    if (inFlight) return await inFlight;
+    if (cached && cached !== previous) return cached;
+    if (nowMs() - lastAttemptAtMs < minRefreshIntervalMs) return null;
+    return await refresh();
   }
 
   async function verifyAssertion(
@@ -476,9 +486,11 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
   ): Promise<VerifyAssertionResult> {
     const keyring = await getKeyring(false);
     const first = await verifyVerifiedMemberAssertion(token, toDual(keyring), verifyOpts);
-    if (!first.ok && first.code === "UNKNOWN_KID" && canRefreshForUnknownKid()) {
-      const refreshed = await refresh();
-      return await verifyVerifiedMemberAssertion(token, toDual(refreshed), verifyOpts);
+    if (!first.ok && first.code === "UNKNOWN_KID") {
+      const refreshed = await getKeyringAfterUnknownKid(keyring);
+      if (refreshed) {
+        return await verifyVerifiedMemberAssertion(token, toDual(refreshed), verifyOpts);
+      }
     }
     return first;
   }
@@ -489,9 +501,11 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
   ): Promise<VerifyAssertionResult> {
     const keyring = await getKeyring(false);
     const first = await verifyVerifiedSessionRequest(request, toDual(keyring), verifyOpts);
-    if (!first.ok && first.code === "UNKNOWN_KID" && canRefreshForUnknownKid()) {
-      const refreshed = await refresh();
-      return await verifyVerifiedSessionRequest(request, toDual(refreshed), verifyOpts);
+    if (!first.ok && first.code === "UNKNOWN_KID") {
+      const refreshed = await getKeyringAfterUnknownKid(keyring);
+      if (refreshed) {
+        return await verifyVerifiedSessionRequest(request, toDual(refreshed), verifyOpts);
+      }
     }
     return first;
   }
@@ -502,9 +516,11 @@ export function createRemoteJwksVerifier(options: RemoteJwksVerifierOptions) {
   ): Promise<VerifyIdTokenResult> {
     const keyring = await getKeyring(false);
     const first = await verifyFederationIdToken(idToken, keyring, verifyOpts);
-    if (!first.ok && first.code === "UNKNOWN_KID" && canRefreshForUnknownKid()) {
-      const refreshed = await refresh();
-      return await verifyFederationIdToken(idToken, refreshed, verifyOpts);
+    if (!first.ok && first.code === "UNKNOWN_KID") {
+      const refreshed = await getKeyringAfterUnknownKid(keyring);
+      if (refreshed) {
+        return await verifyFederationIdToken(idToken, refreshed, verifyOpts);
+      }
     }
     return first;
   }

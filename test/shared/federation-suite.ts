@@ -557,6 +557,62 @@ export function defineFederationSuite(runtimeName: string): void {
       expect(cooled.ok).toBe(false);
       expect(failCalls).toBe(2);
 
+      // Concurrent UNKNOWN_KID during an in-flight refresh MUST join the refresh and both verify
+      let rotCalls = 0;
+      let rotClockMs = NOW * 1000;
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      const pqJwk2 = await exportMlDsa65PublicJwk("k2", kp2.publicKey);
+      const concurrentVerifier = createRemoteJwksVerifier({
+        jwksUrl: `${ISSUER}/.well-known/jwks.json`,
+        minRefreshIntervalMs: 10_000,
+        nowMs: () => rotClockMs,
+        fetchImpl: async () => {
+          rotCalls += 1;
+          if (rotCalls === 1) {
+            return new Response(JSON.stringify({ keys: [pqJwk] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          await refreshGate;
+          return new Response(JSON.stringify({ keys: [pqJwk2, pqJwk] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+      await concurrentVerifier.getKeyring(false);
+      rotClockMs += 15_000;
+      const pA = concurrentVerifier.verifyAssertion(tok2, {
+        expectedIss: ISSUER,
+        expectedAud: AUD_COMPANION,
+        nowSeconds: NOW + 15,
+      });
+      const pB = concurrentVerifier.verifyAssertion(tok2, {
+        expectedIss: ISSUER,
+        expectedAud: AUD_COMPANION,
+        nowSeconds: NOW + 15,
+      });
+      await Promise.resolve();
+      releaseRefresh();
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(resA.ok).toBe(true);
+      expect(resB.ok).toBe(true);
+      expect(rotCalls).toBe(2);
+
+      // 17+ entries in caller's expectedAud policy list must succeed
+      const manyAuds = Array.from({ length: 18 }, (_, i) => `https://app-${i}.example.org`);
+      manyAuds.push(AUD_COMPANION);
+      const manyAudOk = await verifyVerifiedMemberAssertion(
+        tok1,
+        { mlDsa65Keys: [{ kid: "k1", publicKey: kp1.publicKey }] },
+        { expectedIss: ISSUER, expectedAud: manyAuds, nowSeconds: NOW },
+      );
+      expect(manyAudOk.ok).toBe(true);
+
       await expect(
         fetchFederationJwks("http://evil.example.org/.well-known/jwks.json", {
           fetchImpl: async () => new Response('{"keys":[]}'),
@@ -568,7 +624,7 @@ export function defineFederationSuite(runtimeName: string): void {
           fetchImpl: async () => new Response("x".repeat(200)),
         }),
       ).rejects.toThrow(/maximum allowed size/);
-      expect(MAX_FEDERATION_JWKS_BYTES).toBe(65_536);
+      expect(MAX_FEDERATION_JWKS_BYTES).toBe(131_072);
 
       const encFiltered = await importKeyringFromJwks({
         keys: [

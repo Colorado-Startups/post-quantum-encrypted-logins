@@ -25,6 +25,7 @@ import { HOST_ONLY_COOKIES } from "../core/index.js";
 import { verifyPkceS256 } from "../oauth/crypto.js";
 import {
   DEFAULT_ASSERTION_TTL_SECONDS,
+  MAX_ASSERTION_SCOPES,
   VERIFIED_SESSION_HEADER,
   attachVerifiedSessionHeader,
   extractVerifiedSessionToken,
@@ -152,9 +153,13 @@ async function readFormOrJson(
 }
 
 export function createFederationIdpHandlers(options: FederationIdpHandlerOptions) {
-  const issuer = options.issuer.replace(/\/+$/, "");
-  if (!issuer) {
-    throw new Error("Federation issuer must be non-empty");
+  const issuer = options.issuer.trim();
+  if (!issuer || /[\s\u0000-\u001f\u007f]/.test(issuer)) {
+    throw new Error("Federation issuer must be non-empty and contain no whitespace or control characters");
+  }
+  const endpointBase = issuer.replace(/\/+$/, "");
+  if (!endpointBase) {
+    throw new Error("Federation issuer must contain a valid base URL");
   }
   if (!options.allowedAudiences || options.allowedAudiences.length === 0) {
     throw new Error("Federation allowedAudiences must be non-empty");
@@ -282,7 +287,11 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
     const includeProfile = body.data["include_profile"] === true;
     const requestedScopes =
       body.data["scopes"] !== undefined ? parseScopeList(body.data["scopes"]) : undefined;
-    if (requestedScopes && !requestedScopes.every((s) => scopesSupported.includes(s))) {
+    if (
+      requestedScopes &&
+      (requestedScopes.length > MAX_ASSERTION_SCOPES ||
+        !requestedScopes.every((s) => scopesSupported.includes(s)))
+    ) {
       return jsonResponse({ error: "invalid_scope" }, 400, NO_STORE_HEADERS);
     }
 
@@ -335,10 +344,10 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
     const normalizedJwksPath = jwksPath.startsWith("/") ? jwksPath : `/${jwksPath}`;
     const doc = buildOpenIdConfiguration({
       issuer,
-      authorizationEndpoint: `${issuer}${prefix}/authorize`,
-      tokenEndpoint: `${issuer}${prefix}/token`,
-      jwksUri: `${issuer}${normalizedJwksPath}`,
-      userinfoEndpoint: `${issuer}${prefix}/userinfo`,
+      authorizationEndpoint: `${endpointBase}${prefix}/authorize`,
+      tokenEndpoint: `${endpointBase}${prefix}/token`,
+      jwksUri: `${endpointBase}${normalizedJwksPath}`,
+      userinfoEndpoint: `${endpointBase}${prefix}/userinfo`,
       signingAlgs,
       scopesSupported,
     });
@@ -409,6 +418,7 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
     const allowedScopes = new Set(client.allowedScopes ?? scopesSupported);
     if (
       requestedScopes.length === 0 ||
+      requestedScopes.length > MAX_ASSERTION_SCOPES ||
       !requestedScopes.includes("openid") ||
       !requestedScopes.every((s) => allowedScopes.has(s))
     ) {
@@ -435,6 +445,16 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
 
     const state = typeof body.data["state"] === "string" ? body.data["state"] : undefined;
 
+    const sessionRow = await env.DB.prepare(
+      "SELECT created_at FROM member_sessions WHERE token_hash = ?",
+    )
+      .bind(member.token_hash)
+      .first<{ created_at: string }>();
+    const parsedSessionMs = sessionRow ? Date.parse(sessionRow.created_at) : Number.NaN;
+    const authTime = Number.isFinite(parsedSessionMs)
+      ? Math.floor(parsedSessionMs / 1000)
+      : Math.floor(now.getTime() / 1000);
+
     const rawCode = generateOpaqueToken(32);
     const codeHash = await sha256Hex(rawCode);
     const expiresAt = new Date(now.getTime() + authCodeTtl * 1000).toISOString();
@@ -446,7 +466,7 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
       codeChallenge,
       scopes: requestedScopes,
       nonce,
-      authTime: Math.floor(now.getTime() / 1000),
+      authTime,
       expiresAt,
       createdAt: now.toISOString(),
     });
@@ -605,7 +625,7 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
       expectedAud: userInfoAudiences,
       expectedScopes: ["openid"],
       allowV1: allowV1OnUserInfo,
-      requireEmailVerified: requireEmailVerifiedForAssertions,
+      requireEmailVerified: false,
       nowSeconds: Math.floor(getNow().getTime() / 1000),
     });
     if (!verified.ok) {
@@ -619,6 +639,27 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
       .bind(verified.claims.sub)
       .first<MemberRow>();
     if (!member) {
+      return jsonResponse({ error: "invalid_token" }, 401, {
+        ...NO_STORE_HEADERS,
+        "WWW-Authenticate": 'Bearer error="invalid_token"',
+      });
+    }
+
+    const tokenAudList = Array.isArray(verified.claims.aud)
+      ? verified.claims.aud
+      : [verified.claims.aud];
+    const matchingClients = Array.from(clientMap.values()).filter((c) =>
+      tokenAudList.includes(c.audience ?? c.clientId),
+    );
+    const matchesStandalone = tokenAudList.some((a) => allowedAudienceSet.has(a));
+    const needsVerifiedEmail =
+      matchingClients.length > 0 && matchesStandalone
+        ? requireEmailVerifiedForAssertions ||
+          matchingClients.some((c) => c.requireEmailVerified !== false)
+        : matchingClients.length > 0
+          ? matchingClients.some((c) => c.requireEmailVerified !== false)
+          : requireEmailVerifiedForAssertions;
+    if (needsVerifiedEmail && (!verified.claims.emailVerified || member.email_verified_at === null)) {
       return jsonResponse({ error: "invalid_token" }, 401, {
         ...NO_STORE_HEADERS,
         "WWW-Authenticate": 'Bearer error="invalid_token"',

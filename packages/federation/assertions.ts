@@ -31,13 +31,13 @@ export const VERIFIED_SESSION_HEADER = "X-CS-Verified-Session" as const;
 export const DEFAULT_ASSERTION_TTL_SECONDS = 300;
 export const MIN_ASSERTION_TTL_SECONDS = 1;
 export const MAX_ASSERTION_TTL_SECONDS = 3_600;
+export const MAX_ASSERTION_SCOPES = 32;
 export const DEFAULT_FEDERATION_CLOCK_SKEW_SECONDS = 30;
 export const DEFAULT_MAX_VERIFY_LIFETIME_SECONDS = 3_600;
 
 const KID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_IDENTIFIER_LENGTH = 256;
 const MAX_AUDIENCE_ITEMS = 16;
-const MAX_SCOPES = 32;
 const MAX_DISPLAY_NAME_LENGTH = 160;
 const CONTROL_OR_WS_PATTERN = /[\s\u0000-\u001f\u007f]/;
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -188,7 +188,7 @@ function parseExpectedAudienceList(expected: string | readonly string[]): string
   if (typeof expected === "string") {
     return isValidIdentifier(expected) ? [expected] : null;
   }
-  if (!Array.isArray(expected) || expected.length === 0 || expected.length > MAX_AUDIENCE_ITEMS) {
+  if (!Array.isArray(expected) || expected.length === 0) {
     return null;
   }
   const out: string[] = [];
@@ -200,7 +200,7 @@ function parseExpectedAudienceList(expected: string | readonly string[]): string
 }
 
 function parseScopesArray(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > MAX_SCOPES) return null;
+  if (!Array.isArray(value) || value.length > MAX_ASSERTION_SCOPES) return null;
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
