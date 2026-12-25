@@ -5,6 +5,7 @@ import {
   MAX_JOIN_QUESTS,
   confirmPasswordReset,
   createD1AuthHandlers,
+  createMemberSession,
   createMemoryRateLimiter,
   deleteMemberPreservingSuppression,
   hashEmailForSuppression,
@@ -199,6 +200,30 @@ describe("PQ-3 cloudflare-d1 workerd + D1 integration", () => {
     );
     expect(joinRes.status).toBe(200);
     expect(sent[0]?.purpose).toBe("verify_email");
+
+    // Password login BEFORE email verification MUST be rejected (pre-hijacking defense).
+    const unverifiedLogin = await handlers.handleLogin(
+      makeJsonPost("/api/auth/login", {
+        email: "dev@example.org",
+        password: "super-strong-passphrase-1",
+      }),
+      authEnv,
+    );
+    expect(unverifiedLogin.status).toBe(401);
+    expect(await unverifiedLogin.json()).toEqual({ error: "invalid_credentials" });
+
+    // Redeem verify_email token to verify the mailbox, then log out the verify session
+    // so the reset test below cleanly verifies two password-login sessions are revoked.
+    const verifyRes = await handlers.handleVerify(
+      makeJsonPost("/api/auth/verify", { token: sent[0]!.token, purpose: "verify_email" }),
+      authEnv,
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyCookie = extractCookiePair(verifyRes, "cs_session");
+    await handlers.handleLogout(
+      makeJsonPost("/api/auth/logout", {}, { Cookie: verifyCookie }),
+      authEnv,
+    );
 
     // Wrong password rejected
     const badLogin = await handlers.handleLogin(
@@ -395,5 +420,169 @@ describe("PQ-3 cloudflare-d1 workerd + D1 integration", () => {
       .bind("optout@example.org")
       .first<{ resend_sync_status: string; newsletter_opt_in: number }>();
     expect(rejoined).toEqual({ resend_sync_status: "suppressed", newsletter_opt_in: 0 });
+  });
+
+  it("blocks unverified password login, revokes pre-verification sessions, and clears unverified credentials on magic_login", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const handlers = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    // Case 1: Pre-existing session on an unverified member is revoked on verify_email.
+    await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", {
+        email: "preverify@example.org",
+        password: "signup-strong-passphrase-1",
+      }),
+      authEnv,
+    );
+    const preverifyToken = sent[0]!.token;
+    const preverifyMember = await env.DB.prepare("SELECT id FROM community_members WHERE email = ?")
+      .bind("preverify@example.org")
+      .first<{ id: string }>();
+    const preVerifySession = await createMemberSession(env.DB, preverifyMember!.id);
+
+    const verifyRes = await handlers.handleVerify(
+      makeJsonPost("/api/auth/verify", { token: preverifyToken, purpose: "verify_email" }),
+      authEnv,
+    );
+    expect(verifyRes.status).toBe(200);
+    const freshCookie = extractCookiePair(verifyRes, "cs_session");
+    expect(
+      (
+        await handlers.handleMe(
+          new Request(`${ORIGIN}/api/auth/me`, {
+            headers: { Cookie: `cs_session=${preVerifySession.token}` },
+          }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await handlers.handleMe(
+          new Request(`${ORIGIN}/api/auth/me`, { headers: { Cookie: freshCookie } }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(200);
+
+    // Case 2: Attacker signs up victim email with password; victim claims via magic_login.
+    await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", {
+        email: "victim@example.org",
+        password: "attacker-strong-passphrase-1",
+      }),
+      authEnv,
+    );
+    const attackerVerifyToken = sent[1]!.token;
+    const victimRow = await env.DB.prepare("SELECT id FROM community_members WHERE email = ?")
+      .bind("victim@example.org")
+      .first<{ id: string }>();
+    const attackerPreSession = await createMemberSession(env.DB, victimRow!.id);
+
+    // Attacker password login is blocked before verification.
+    expect(
+      (
+        await handlers.handleLogin(
+          makeJsonPost("/api/auth/login", {
+            email: "victim@example.org",
+            password: "attacker-strong-passphrase-1",
+          }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(401);
+
+    // Victim requests and redeems magic_login.
+    await handlers.handleLogin(
+      makeJsonPost("/api/auth/login", { email: "victim@example.org", mode: "magic" }),
+      authEnv,
+    );
+    const victimMagicToken = sent[2]!.token;
+    const magicVerifyRes = await handlers.handleVerify(
+      makeJsonPost("/api/auth/verify", { token: victimMagicToken, purpose: "magic_login" }),
+      authEnv,
+    );
+    expect(magicVerifyRes.status).toBe(200);
+    const magicBody = (await magicVerifyRes.json()) as {
+      member: { email_verified: boolean; has_password: boolean };
+    };
+    expect(magicBody.member.email_verified).toBe(true);
+    expect(magicBody.member.has_password).toBe(false);
+
+    // Attacker session, password, and verify_email token are all invalidated.
+    expect(
+      (
+        await handlers.handleMe(
+          new Request(`${ORIGIN}/api/auth/me`, {
+            headers: { Cookie: `cs_session=${attackerPreSession.token}` },
+          }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await handlers.handleLogin(
+          makeJsonPost("/api/auth/login", {
+            email: "victim@example.org",
+            password: "attacker-strong-passphrase-1",
+          }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await handlers.handleVerify(
+          makeJsonPost("/api/auth/verify", { token: attackerVerifyToken, purpose: "verify_email" }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(400);
+
+    // Case 3: Already-verified member redeeming magic_login keeps existing session & password.
+    const verifiedSessionCookie = extractCookiePair(
+      await handlers.handleLogin(
+        makeJsonPost("/api/auth/login", {
+          email: "preverify@example.org",
+          password: "signup-strong-passphrase-1",
+        }),
+        authEnv,
+      ),
+      "cs_session",
+    );
+    await handlers.handleLogin(
+      makeJsonPost("/api/auth/login", { email: "preverify@example.org", mode: "magic" }),
+      authEnv,
+    );
+    const verifiedMagicRes = await handlers.handleVerify(
+      makeJsonPost("/api/auth/verify", { token: sent[3]!.token, purpose: "magic_login" }),
+      authEnv,
+    );
+    expect(verifiedMagicRes.status).toBe(200);
+    expect(
+      (
+        await handlers.handleMe(
+          new Request(`${ORIGIN}/api/auth/me`, { headers: { Cookie: verifiedSessionCookie } }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await handlers.handleLogin(
+          makeJsonPost("/api/auth/login", {
+            email: "preverify@example.org",
+            password: "signup-strong-passphrase-1",
+          }),
+          authEnv,
+        )
+      ).status,
+    ).toBe(200);
   });
 });

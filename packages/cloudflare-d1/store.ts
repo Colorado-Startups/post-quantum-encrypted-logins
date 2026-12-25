@@ -402,7 +402,7 @@ export async function authenticateWithPassword(
     .prepare("SELECT * FROM community_members WHERE email = ?")
     .bind(normalized)
     .first<MemberRow>();
-  if (!member || !member.password_hash) {
+  if (!member || !member.password_hash || member.email_verified_at === null) {
     await verifyPassword(password, DUMMY_PASSWORD_HASH, pepper);
     return { ok: false, code: "invalid_credentials" };
   }
@@ -423,7 +423,8 @@ export async function authenticateWithPassword(
   const insert = await db
     .prepare(
       `INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at)
-       SELECT ?, id, ?, ?, ? FROM community_members WHERE id = ? AND password_hash = ?`,
+       SELECT ?, id, ?, ?, ? FROM community_members
+       WHERE id = ? AND password_hash = ? AND email_verified_at IS NOT NULL`,
     )
     .bind(tokenHash, nowIso, sessionExpiresAt, nowIso, member.id, member.password_hash)
     .run();
@@ -485,21 +486,69 @@ export async function verifyAuthTokenAndCreateSession(
     return { ok: false, code: "invalid_token" };
   }
 
-  await db
+  const revokePreVerificationSessions = db
     .prepare(
-      `UPDATE community_members
-       SET email_verified_at = COALESCE(email_verified_at, ?),
-           last_login_at = ?,
-           updated_at = ?
-       WHERE id = ?`,
+      `DELETE FROM member_sessions
+       WHERE member_id = ?
+         AND EXISTS (
+           SELECT 1 FROM community_members
+           WHERE id = ? AND email_verified_at IS NULL
+         )`,
     )
-    .bind(nowIso, nowIso, nowIso, consumed.memberId)
-    .run();
+    .bind(consumed.memberId, consumed.memberId);
 
-  const member = await db
-    .prepare("SELECT * FROM community_members WHERE id = ?")
-    .bind(consumed.memberId)
-    .first<MemberRow>();
+  const statements =
+    matchedPurpose === "magic_login"
+      ? [
+          revokePreVerificationSessions,
+          db
+            .prepare(
+              `DELETE FROM member_oauth_identities
+               WHERE member_id = ? AND email_verified = 0
+                 AND EXISTS (
+                   SELECT 1 FROM community_members
+                   WHERE id = ? AND email_verified_at IS NULL
+                 )`,
+            )
+            .bind(consumed.memberId, consumed.memberId),
+          db
+            .prepare(
+              `DELETE FROM member_auth_tokens
+               WHERE member_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM community_members
+                   WHERE id = ? AND email_verified_at IS NULL
+                 )`,
+            )
+            .bind(consumed.memberId, consumed.memberId),
+          db
+            .prepare(
+              `UPDATE community_members
+               SET password_hash = CASE WHEN email_verified_at IS NULL THEN NULL ELSE password_hash END,
+                   email_verified_at = COALESCE(email_verified_at, ?),
+                   last_login_at = ?,
+                   updated_at = ?
+               WHERE id = ?
+               RETURNING *`,
+            )
+            .bind(nowIso, nowIso, nowIso, consumed.memberId),
+        ]
+      : [
+          revokePreVerificationSessions,
+          db
+            .prepare(
+              `UPDATE community_members
+               SET email_verified_at = COALESCE(email_verified_at, ?),
+                   last_login_at = ?,
+                   updated_at = ?
+               WHERE id = ?
+               RETURNING *`,
+            )
+            .bind(nowIso, nowIso, nowIso, consumed.memberId),
+        ];
+
+  const results = await db.batch<MemberRow>(statements);
+  const member = results[results.length - 1]?.results?.[0] ?? null;
   if (!member) {
     return { ok: false, code: "invalid_token" };
   }
@@ -588,6 +637,16 @@ export async function confirmPasswordReset(
   const results = await db.batch([
     db
       .prepare(
+        `DELETE FROM member_oauth_identities
+         WHERE member_id = ? AND email_verified = 0
+           AND EXISTS (
+             SELECT 1 FROM community_members
+             WHERE id = ? AND email_verified_at IS NULL
+           )`,
+      )
+      .bind(consumed.memberId, consumed.memberId),
+    db
+      .prepare(
         `UPDATE community_members
          SET password_hash = ?,
              email_verified_at = COALESCE(email_verified_at, ?),
@@ -601,7 +660,7 @@ export async function confirmPasswordReset(
     db.prepare("DELETE FROM member_sessions WHERE member_id = ?").bind(consumed.memberId),
   ]);
 
-  const sessionsRevoked = results[2]?.meta.changes ?? 0;
+  const sessionsRevoked = results[3]?.meta.changes ?? 0;
   return { ok: true, memberId: consumed.memberId, sessionsRevoked };
 }
 
