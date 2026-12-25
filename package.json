@@ -12,6 +12,10 @@
     "./core": {
       "types": "./dist/packages/core/index.d.ts",
       "default": "./dist/packages/core/index.js"
+    },
+    "./cloudflare-d1": {
+      "types": "./dist/packages/cloudflare-d1/index.d.ts",
+      "default": "./dist/packages/cloudflare-d1/index.js"
     }
   },
   "files": [

@@ -7,6 +7,7 @@
 - **Edge TLS check:** Inspects `request.cf.tlsClientKeyExchangeGroup` for hybrid post-quantum `X25519MLKEM768` (observe or `426` enforce mode).
 - **Token signing (`v2`):** Native WebCrypto `ML-DSA-65` (FIPS 204) signatures with zero-downtime `v1` HMAC-SHA256 dual-verify migration.
 - **At-rest envelope encryption:** Native WebCrypto `ML-KEM-768` (FIPS 203) + `HKDF-SHA-256` + `AES-256-GCM` (`pqe1`) with AAD context binding for D1 secrets.
+- **Cloudflare D1 Auth (`packages/cloudflare-d1/`):** Join, magic-link, exact `100,000`-iter PBKDF2-SHA256 + `PASSWORD_PEPPER` password login, host-only cookies, same-origin CSRF checks, per-route rate limiting, and append-only `email_suppressions` ledger.
 - **Passkeys & MFA (planned PQ-4):** WebAuthn L3 advertising COSE `-49` (`ML-DSA-65`), `-48` (`ML-DSA-44`), `-50` (`ML-DSA-87`) with `ES256`/`EdDSA` fallback, plus encrypted TOTP and single-use recovery codes.
 - **OAuth/OIDC, AI Connectors & Native Bridge (planned PQ-5 to PQ-8):** 15-provider WebCrypto OAuth 2.0/OIDC, OAuth 2.1 PKCE/DCR for 20 AI apps, cross-origin `ML-DSA-65` federation assertions, and Rust / Tauri 2 native OS Keychain auth (`crates/pq-auth-native`).
 
