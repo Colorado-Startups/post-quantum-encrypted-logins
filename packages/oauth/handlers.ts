@@ -471,7 +471,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
     }
 
     const signingSecret = getOAuthSigningSecret(env);
-    if (!signingSecret) {
+    if (!signingSecret || !options.onSendAuthEmail) {
       return jsonResponse({ error: "unavailable" }, 503);
     }
 

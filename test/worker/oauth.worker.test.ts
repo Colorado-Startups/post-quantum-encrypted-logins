@@ -778,4 +778,61 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
       .first<{ cnt: number }>();
     expect(legitCount?.cnt).toBe(1);
   });
+
+  it("refuses handleComplete with 503 and creates no account when onSendAuthEmail is missing", async () => {
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      X_OAUTH_CLIENT_ID: "x-id",
+      X_OAUTH_CLIENT_SECRET: "x-sec",
+    };
+    const handlersNoEmail = createOAuthHandlers({
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+        }
+        return new Response(
+          JSON.stringify({ data: { id: "x-no-sender", name: "No Sender", username: "nosender" } }),
+        );
+      },
+    });
+    const start = await handlersNoEmail.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+      oauthEnv,
+    );
+    const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+    const cb = await handlersNoEmail.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: getSetCookiePair(start, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    const pendingCookie = getSetCookiePair(cb, OAUTH_PENDING_COOKIE);
+    const res = await handlersNoEmail.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pendingCookie,
+        },
+        body: JSON.stringify({
+          email: "nosender@example.org",
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "unavailable" });
+    expect(res.headers.getSetCookie()).toHaveLength(0);
+    const row = await env.DB.prepare("SELECT id FROM community_members WHERE email = ?")
+      .bind("nosender@example.org")
+      .first();
+    expect(row).toBeNull();
+  });
 });
