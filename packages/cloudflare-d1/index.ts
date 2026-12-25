@@ -51,6 +51,7 @@ export {
 } from "./suppression.js";
 
 export {
+  MAX_JOIN_QUESTS,
   authenticateWithPassword,
   confirmPasswordReset,
   consumeAuthToken,

@@ -29,6 +29,7 @@ import {
   sha256Hex,
 } from "./security.js";
 import {
+  MAX_JOIN_QUESTS,
   authenticateWithPassword,
   confirmPasswordReset,
   joinMember,
@@ -136,7 +137,11 @@ export function createD1AuthHandlers(options: D1AuthHandlerOptions = {}) {
 
     const rawQuests = body.data["completed_quests"];
     const completedQuests = Array.isArray(rawQuests)
-      ? rawQuests.filter((item): item is string => typeof item === "string" && item.length <= 64)
+      ? [
+          ...new Set(
+            rawQuests.filter((item): item is string => typeof item === "string" && item.length <= 64),
+          ),
+        ].slice(0, MAX_JOIN_QUESTS)
       : undefined;
 
     const result = await joinMember(

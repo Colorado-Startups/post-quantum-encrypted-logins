@@ -2,6 +2,8 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  MAX_JOIN_QUESTS,
+  confirmPasswordReset,
   createD1AuthHandlers,
   createMemoryRateLimiter,
   deleteMemberPreservingSuppression,
@@ -238,13 +240,46 @@ describe("PQ-3 cloudflare-d1 workerd + D1 integration", () => {
     const c1 = extractCookiePair(login1, "cs_session");
     const c2 = extractCookiePair(login2, "cs_session");
 
-    // Request password reset and confirm
+    // Duplicate join with password returns identical neutral response (and equalizes PBKDF2 work)
+    const dupPwRes = await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", {
+        email: "dev@example.org",
+        password: "other-strong-passphrase-9",
+      }),
+      authEnv,
+    );
+    expect(dupPwRes.status).toBe(200);
+    expect(await dupPwRes.json()).toEqual({ ok: true, status: "accepted" });
+
+    // completed_quests is capped at MAX_JOIN_QUESTS
+    const manyQuests = Array.from({ length: 50 }, (_, i) => `quest_${i}`);
+    await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", {
+        email: "quests@example.org",
+        completed_quests: manyQuests,
+      }),
+      authEnv,
+    );
+    const questCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM member_quests q
+       INNER JOIN community_members m ON m.id = q.member_id
+       WHERE m.email = ?`,
+    )
+      .bind("quests@example.org")
+      .first<{ cnt: number }>();
+    expect(questCount?.cnt).toBe(MAX_JOIN_QUESTS);
+
+    // Request password reset; empty pepper must reject BEFORE burning token
     const resetReq = await handlers.handlePasswordReset(
       makeJsonPost("/api/auth/reset", { email: "dev@example.org" }),
       authEnv,
     );
     expect(resetReq.status).toBe(202);
     const resetToken = sent[sent.length - 1]!.token;
+
+    await expect(
+      confirmPasswordReset(env.DB, resetToken, "brand-new-passphrase-2", ""),
+    ).rejects.toThrow(/PASSWORD_PEPPER/);
 
     const resetConfirm = await handlers.handlePasswordReset(
       makeJsonPost("/api/auth/reset", {

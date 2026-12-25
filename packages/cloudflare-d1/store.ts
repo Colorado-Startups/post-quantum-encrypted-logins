@@ -34,6 +34,7 @@ import type {
 
 const SOURCE_CHANNEL_PATTERN = /[^a-z0-9_-]/gi;
 const QUEST_ID_PATTERN = /^[a-z0-9_-]{1,64}$/;
+export const MAX_JOIN_QUESTS = 32;
 
 export function toSafeMember(row: MemberRow): SafeMember {
   return {
@@ -199,16 +200,7 @@ export async function joinMember(
     throw new Error("Invalid email address");
   }
 
-  const existing = await db
-    .prepare("SELECT id FROM community_members WHERE email = ?")
-    .bind(email)
-    .first<{ id: string }>();
-  if (existing) {
-    return { created: false, neutral: true };
-  }
-
   const hasPassword = typeof input.password === "string" && input.password.length > 0;
-  let passwordHash: string | null = null;
   if (hasPassword) {
     if (!isValidPassword(input.password)) {
       throw new Error("Password length out of allowed range");
@@ -216,7 +208,22 @@ export async function joinMember(
     if (!options?.pepper) {
       throw new Error("PASSWORD_PEPPER is required when joining with a password");
     }
-    passwordHash = await hashPassword(input.password, options.pepper);
+  }
+
+  const existing = await db
+    .prepare("SELECT id FROM community_members WHERE email = ?")
+    .bind(email)
+    .first<{ id: string }>();
+  if (existing) {
+    if (hasPassword && options?.pepper) {
+      await verifyPassword(input.password as string, DUMMY_PASSWORD_HASH, options.pepper);
+    }
+    return { created: false, neutral: true };
+  }
+
+  let passwordHash: string | null = null;
+  if (hasPassword && options?.pepper) {
+    passwordHash = await hashPassword(input.password as string, options.pepper);
   }
 
   const now = options?.now ?? new Date();
@@ -252,7 +259,7 @@ export async function joinMember(
     ...new Set(
       (input.completedQuests ?? []).filter((q) => QUEST_ID_PATTERN.test(q)),
     ),
-  ];
+  ].slice(0, MAX_JOIN_QUESTS);
 
   try {
     await db.batch([
@@ -566,15 +573,19 @@ export async function confirmPasswordReset(
   if (!isValidPassword(newPassword)) {
     return { ok: false, code: "invalid_password" };
   }
+  if (!pepper) {
+    throw new Error("PASSWORD_PEPPER is required");
+  }
   const now = options?.now ?? new Date();
   const nowIso = now.toISOString();
+  // Hash BEFORE consuming the token so a pepper/crypto error never burns it.
+  const passwordHash = await hashPassword(newPassword, pepper);
   const consumed = await consumeAuthToken(db, rawToken, "password_reset", now);
   if (!consumed) {
     return { ok: false, code: "invalid_token" };
   }
 
-  const passwordHash = await hashPassword(newPassword, pepper);
-  await db.batch([
+  const results = await db.batch([
     db
       .prepare(
         `UPDATE community_members
@@ -587,9 +598,10 @@ export async function confirmPasswordReset(
     db
       .prepare("DELETE FROM member_auth_tokens WHERE member_id = ? AND consumed_at IS NULL")
       .bind(consumed.memberId),
+    db.prepare("DELETE FROM member_sessions WHERE member_id = ?").bind(consumed.memberId),
   ]);
 
-  const sessionsRevoked = await revokeAllMemberSessions(db, consumed.memberId);
+  const sessionsRevoked = results[2]?.meta.changes ?? 0;
   return { ok: true, memberId: consumed.memberId, sessionsRevoked };
 }
 
