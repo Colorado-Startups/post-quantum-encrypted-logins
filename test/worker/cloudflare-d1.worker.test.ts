@@ -771,4 +771,77 @@ describe("PQ-3 cloudflare-d1 workerd + D1 integration", () => {
       }),
     ).toEqual({ ok: false, code: "invalid_token" });
   });
+
+  it("awaits async onSendAuthEmail when ctx is omitted and uses waitUntil when ctx is supplied", async () => {
+    const completed: string[] = [];
+    const handlers = createD1AuthHandlers({
+      onSendAuthEmail: async (dispatch) => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        completed.push(dispatch.purpose);
+      },
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    // Without ctx, each handler must await onSendAuthEmail before returning.
+    const joinRes = await handlers.handleJoin(
+      makeJsonPost("/api/auth/join", { email: "await-email@example.org" }),
+      authEnv,
+    );
+    expect(joinRes.status).toBe(200);
+    expect(completed).toEqual(["magic_login"]);
+
+    const loginRes = await handlers.handleLogin(
+      makeJsonPost("/api/auth/login", { email: "await-email@example.org", mode: "magic" }),
+      authEnv,
+    );
+    expect(loginRes.status).toBe(202);
+    expect(completed).toEqual(["magic_login", "magic_login"]);
+
+    const resetRes = await handlers.handlePasswordReset(
+      makeJsonPost("/api/auth/reset", { email: "await-email@example.org" }),
+      authEnv,
+    );
+    expect(resetRes.status).toBe(202);
+    expect(completed).toEqual(["magic_login", "magic_login", "password_reset"]);
+
+    // Rejecting async callback without ctx is awaited and swallowed cleanly.
+    let rejectionFinished = false;
+    const rejectingHandlers = createD1AuthHandlers({
+      onSendAuthEmail: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        rejectionFinished = true;
+        throw new Error("smtp down");
+      },
+    });
+    const failJoin = await rejectingHandlers.handleJoin(
+      makeJsonPost("/api/auth/join", { email: "reject-email@example.org" }),
+      authEnv,
+    );
+    expect(failJoin.status).toBe(200);
+    expect(rejectionFinished).toBe(true);
+
+    // With ctx, handler registers promise via waitUntil and returns before resolution.
+    let releaseDeferred!: () => void;
+    let deferredResolved = false;
+    const waited: Promise<unknown>[] = [];
+    const deferredHandlers = createD1AuthHandlers({
+      onSendAuthEmail: async () => {
+        await new Promise<void>((resolve) => {
+          releaseDeferred = resolve;
+        });
+        deferredResolved = true;
+      },
+    });
+    const ctxLogin = await deferredHandlers.handleLogin(
+      makeJsonPost("/api/auth/login", { email: "await-email@example.org", mode: "magic" }),
+      authEnv,
+      { waitUntil: (p) => { waited.push(p); } },
+    );
+    expect(ctxLogin.status).toBe(202);
+    expect(waited).toHaveLength(1);
+    expect(deferredResolved).toBe(false);
+    releaseDeferred();
+    await Promise.all(waited);
+    expect(deferredResolved).toBe(true);
+  });
 });

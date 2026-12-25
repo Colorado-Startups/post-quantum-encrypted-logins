@@ -531,6 +531,8 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
         .catch(() => {});
       if (ctx) {
         ctx.waitUntil(promise);
+      } else {
+        await promise;
       }
     }
 

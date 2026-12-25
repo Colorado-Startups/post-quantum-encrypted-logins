@@ -58,16 +58,18 @@ function optionalString(obj: Record<string, unknown>, key: string, maxLen: numbe
   return val;
 }
 
-function dispatchEmail(
+async function dispatchEmail(
   onSend: D1AuthHandlerOptions["onSendAuthEmail"],
   dispatch: AuthEmailDispatch,
   ctx?: ExecutionContextLike,
-): void {
+): Promise<void> {
   if (!onSend) return;
   const promise = Promise.resolve().then(() => onSend(dispatch)).catch(() => {});
   if (ctx) {
     ctx.waitUntil(promise);
+    return;
   }
+  await promise;
 }
 
 export function createD1AuthHandlers(options: D1AuthHandlerOptions = {}) {
@@ -172,7 +174,7 @@ export function createD1AuthHandlers(options: D1AuthHandlerOptions = {}) {
     );
 
     if (result.created) {
-      dispatchEmail(
+      await dispatchEmail(
         options.onSendAuthEmail,
         {
           purpose: result.tokenPurpose,
@@ -229,7 +231,7 @@ export function createD1AuthHandlers(options: D1AuthHandlerOptions = {}) {
         tokenTtlSeconds: tokenTtl,
       });
       if (issued.issued) {
-        dispatchEmail(
+        await dispatchEmail(
           options.onSendAuthEmail,
           {
             purpose: "magic_login",
@@ -386,7 +388,7 @@ export function createD1AuthHandlers(options: D1AuthHandlerOptions = {}) {
       tokenTtlSeconds: tokenTtl,
     });
     if (issued.issued) {
-      dispatchEmail(
+      await dispatchEmail(
         options.onSendAuthEmail,
         {
           purpose: "password_reset",
