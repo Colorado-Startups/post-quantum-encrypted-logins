@@ -203,6 +203,130 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     );
     expect(badAi.status).toBe(400);
     expect(await badAi.json()).toEqual({ error: "invalid_ai_client" });
+
+    // Optional client_name defaults cleanly (RFC 7591 §2), and read-only default pairing intersects scopesSupported
+    const unnamedReg = await handlers.handleRegister(
+      postJson("/api/ai-oauth/register", {
+        ai_client_id: "goose",
+        redirect_uris: ["http://127.0.0.1/cb"],
+        scope: "mcp:read",
+      }),
+      d1Env,
+    );
+    expect(unnamedReg.status).toBe(201);
+    const unnamedBody = (await unnamedReg.json()) as { client_name: string; client_id: string };
+    expect(unnamedBody.client_name).toBe("Goose");
+
+    const roHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: "https://mcp.example.org",
+      scopesSupported: ["mcp:read"],
+    });
+    const roPair = await roHandlers.handleCreatePairingCode(
+      postJson("/api/ai-oauth/pairing/create", { ai_client_id: "ollama" }, memberCookie),
+      d1Env,
+    );
+    expect(roPair.status).toBe(201);
+    expect(((await roPair.json()) as { scope: string }).scope).toBe("mcp:read");
+
+    // Bare origin resource URI preserves exact string across authorize -> token exchange
+    const barePkce = await createPkce();
+    const bareAuth = (await (
+      await roHandlers.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: unnamedBody.client_id,
+            redirect_uri: "http://127.0.0.1/cb",
+            code_challenge: barePkce.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read",
+            resource: "https://mcp.example.org",
+          },
+          memberCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+    const bareTok = await roHandlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code: bareAuth.code,
+        client_id: unnamedBody.client_id,
+        redirect_uri: "http://127.0.0.1/cb",
+        code_verifier: barePkce.codeVerifier,
+        resource: "https://mcp.example.org",
+      }),
+      d1Env,
+    );
+    expect(bareTok.status).toBe(200);
+
+    // Client with valid access token but expired refresh token stays protected from LRU eviction
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM ai_client_grants"),
+      env.DB.prepare("DELETE FROM ai_oauth_auth_codes"),
+      env.DB.prepare("DELETE FROM ai_oauth_clients"),
+    ]);
+    const shortRefresh = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      maxDcrClients: 2,
+      accessTokenTtlSeconds: 3_600,
+      refreshTokenTtlSeconds: 600,
+      now: () => new Date("2026-12-25T10:00:00Z"),
+    });
+    const sr1 = (await (
+      await shortRefresh.handleRegister(
+        postJson("/api/ai-oauth/register", {
+          client_name: "Live Access",
+          redirect_uris: ["http://127.0.0.1/cb"],
+          scope: "mcp:read",
+        }),
+        d1Env,
+      )
+    ).json()) as { client_id: string };
+    const srPkce = await createPkce();
+    const srCode = (await (
+      await shortRefresh.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: sr1.client_id,
+            redirect_uri: "http://127.0.0.1/cb",
+            code_challenge: srPkce.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read",
+          },
+          memberCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+    await shortRefresh.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code: srCode.code,
+        client_id: sr1.client_id,
+        redirect_uri: "http://127.0.0.1/cb",
+        code_verifier: srPkce.codeVerifier,
+      }),
+      d1Env,
+    );
+    await registerDcrClient(
+      env.DB,
+      { clientName: "Idle Newer", redirectUris: ["http://127.0.0.1/cb"] },
+      { maxClients: 2, now: new Date("2026-12-25T10:05:00Z") },
+    );
+    const afterEvict = await registerDcrClient(
+      env.DB,
+      { clientName: "Third", redirectUris: ["http://127.0.0.1/cb"] },
+      { maxClients: 2, now: new Date("2026-12-25T10:20:00Z") },
+    );
+    expect(afterEvict.ok).toBe(true);
+    const surviving = await env.DB.prepare(
+      "SELECT client_name FROM ai_oauth_clients ORDER BY client_name ASC",
+    ).all<{ client_name: string }>();
+    expect(surviving.results?.map((r) => r.client_name)).toEqual(["Live Access", "Third"]);
   });
 
   it("completes OAuth 2.1 PKCE S256 authorize -> token -> refresh rotation and rejects plain/replay/escalation", async () => {

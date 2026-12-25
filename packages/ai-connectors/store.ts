@@ -248,7 +248,7 @@ function sanitizeOptionalResource(raw: string | null | undefined): string | null
     const parsed = new URL(cleaned);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
     if (parsed.hash !== "") return null;
-    return parsed.toString();
+    return cleaned;
   } catch {
     return null;
   }
@@ -257,7 +257,7 @@ function sanitizeOptionalResource(raw: string | null | undefined): string | null
 export async function registerDcrClient(
   db: D1LikeDatabase,
   input: {
-    clientName: string;
+    clientName?: string | undefined;
     redirectUris: readonly string[];
     aiClientId?: string | null | undefined;
     scopes?: readonly string[] | undefined;
@@ -279,11 +279,6 @@ export async function registerDcrClient(
         | "client_capacity_exceeded";
     }
 > {
-  const clientName = singleLine(input.clientName).slice(0, 120);
-  if (!clientName) {
-    return { ok: false, code: "invalid_client_name" };
-  }
-
   if (
     !Array.isArray(input.redirectUris) ||
     input.redirectUris.length === 0 ||
@@ -306,6 +301,16 @@ export async function registerDcrClient(
     resolvedAiClientId = resolveAiClientId(input.aiClientId);
     if (!resolvedAiClientId) {
       return { ok: false, code: "invalid_ai_client" };
+    }
+  }
+
+  let clientName: string;
+  if (input.clientName === undefined) {
+    clientName = resolvedAiClientId ? AI_CLIENTS[resolvedAiClientId].name : "MCP Client";
+  } else {
+    clientName = singleLine(input.clientName).slice(0, 120);
+    if (!clientName) {
+      return { ok: false, code: "invalid_client_name" };
     }
   }
 
@@ -340,7 +345,10 @@ export async function registerDcrClient(
              SELECT 1 FROM ai_client_grants g
              WHERE g.client_id = c.client_id
                AND g.revoked_at IS NULL
-               AND COALESCE(g.refresh_expires_at, g.access_expires_at) > ?
+               AND (
+                 g.access_expires_at > ?
+                 OR (g.refresh_expires_at IS NOT NULL AND g.refresh_expires_at > ?)
+               )
            )
            AND NOT EXISTS (
              SELECT 1 FROM ai_oauth_auth_codes a
@@ -352,7 +360,7 @@ export async function registerDcrClient(
            LIMIT ?
          )`,
       )
-      .bind(nowIso, nowIso, excess)
+      .bind(nowIso, nowIso, nowIso, excess)
       .run();
     currentCount -= evictedIdle.meta.changes ?? 0;
     if (currentCount >= maxClients) {
@@ -754,8 +762,11 @@ export async function createPairingCode(
   }
 
   const supportedScopes = input.allowedScopes ?? DEFAULT_AI_CONNECTOR_SCOPES;
+  const supportedSet = new Set(supportedScopes);
   const requested =
-    input.scopes && input.scopes.length > 0 ? input.scopes : AI_CLIENTS[aiClientId].defaultScopes;
+    input.scopes && input.scopes.length > 0
+      ? input.scopes
+      : AI_CLIENTS[aiClientId].defaultScopes.filter((s) => supportedSet.has(s));
   const scopeCheck = validateRequestedScopes(requested, supportedScopes);
   if (!scopeCheck.ok) {
     return { ok: false, code: "invalid_scope" };

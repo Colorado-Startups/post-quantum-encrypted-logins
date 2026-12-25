@@ -202,8 +202,11 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
       return jsonResponse({ error: "invalid_client_metadata" }, 400);
     }
 
-    const clientName =
-      typeof body.data["client_name"] === "string" ? body.data["client_name"] : "";
+    const rawClientName = body.data["client_name"];
+    if (rawClientName !== undefined && typeof rawClientName !== "string") {
+      return jsonResponse({ error: "invalid_client_name" }, 400);
+    }
+    const clientName = rawClientName;
     const rawRedirects = body.data["redirect_uris"];
     const redirectUris = Array.isArray(rawRedirects)
       ? rawRedirects.filter((item): item is string => typeof item === "string")
