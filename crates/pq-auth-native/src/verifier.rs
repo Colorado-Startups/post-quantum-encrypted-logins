@@ -451,15 +451,15 @@ impl<'a> VerifyIdTokenOptions<'a> {
 }
 
 /// Verified claims extracted from an `ML-DSA-65` OIDC ID token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OidcIdTokenClaims {
     pub iss: String,
     pub sub: String,
     pub aud: Vec<String>,
-    pub iat: i64,
-    pub exp: i64,
+    pub iat: f64,
+    pub exp: f64,
     pub auth_time: Option<i64>,
-    pub nbf: Option<i64>,
+    pub nbf: Option<f64>,
     pub azp: Option<String>,
     pub nonce: Option<String>,
     pub email: Option<String>,
@@ -468,7 +468,7 @@ pub struct OidcIdTokenClaims {
 }
 
 /// Result of a successfully verified `ML-DSA-65` OIDC ID token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedIdToken {
     pub alg: &'static str,
     pub kid: String,
@@ -495,7 +495,10 @@ fn has_ws_or_control(s: &str) -> bool {
 }
 
 fn is_valid_identifier(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_IDENTIFIER_LENGTH && s.trim() == s && !has_ws_or_control(s)
+    !s.is_empty()
+        && s.encode_utf16().count() <= MAX_IDENTIFIER_LENGTH
+        && s.trim() == s
+        && !has_ws_or_control(s)
 }
 
 fn is_valid_scope_token(s: &str) -> bool {
@@ -741,7 +744,10 @@ pub fn verify_v2_assertion(
         None => None,
         Some(v) => {
             let s = v.as_str().ok_or(VerifyError::InvalidClaims)?;
-            if s.is_empty() || s.len() > MAX_DISPLAY_NAME_LENGTH || has_ascii_control(s) {
+            if s.is_empty()
+                || s.encode_utf16().count() > MAX_DISPLAY_NAME_LENGTH
+                || has_ascii_control(s)
+            {
                 return Err(VerifyError::InvalidClaims);
             }
             Some(s.to_owned())
@@ -776,6 +782,33 @@ pub fn verify_v2_assertion(
             scopes,
         },
     })
+}
+
+fn parse_numeric_date(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite())
+}
+
+fn validate_oidc_lifetime_and_window(
+    iat: f64,
+    exp: f64,
+    now: f64,
+    skew: f64,
+    max_lifetime: f64,
+) -> Result<(), VerifyError> {
+    if exp < iat {
+        return Err(VerifyError::InvalidPayload);
+    }
+    let lifetime = exp - iat;
+    if !lifetime.is_finite() || lifetime > max_lifetime {
+        return Err(VerifyError::LifetimeExceeded);
+    }
+    if exp <= now - skew {
+        return Err(VerifyError::TokenExpired);
+    }
+    if iat > now + skew {
+        return Err(VerifyError::TokenNotYetValid);
+    }
+    Ok(())
 }
 
 /// Verifies an `ML-DSA-65` OIDC ID token matching `packages/federation/oidc.ts`.
@@ -829,31 +862,25 @@ pub fn verify_oidc_id_token(
 
     let payload = parse_payload_object(payload_b64)?;
 
-    let iat = payload.get("iat").and_then(Value::as_i64).ok_or(VerifyError::MissingClaims)?;
-    let exp = payload.get("exp").and_then(Value::as_i64).ok_or(VerifyError::MissingClaims)?;
+    let iat = payload.get("iat").and_then(parse_numeric_date).ok_or(VerifyError::MissingClaims)?;
+    let exp = payload.get("exp").and_then(parse_numeric_date).ok_or(VerifyError::MissingClaims)?;
     let sub = payload.get("sub").and_then(Value::as_str).ok_or(VerifyError::MissingClaims)?;
     if sub.is_empty() {
         return Err(VerifyError::MissingClaims);
     }
 
     let now = match options.now_seconds {
-        Some(n) => n,
-        None => current_unix_seconds()?,
+        Some(n) => n as f64,
+        None => current_unix_seconds()? as f64,
     };
-    validate_lifetime_and_window(
-        iat,
-        exp,
-        now,
-        options.clock_skew_seconds,
-        options.max_lifetime_seconds,
-        VerifyError::TokenNotYetValid,
-    )?;
+    let skew = options.clock_skew_seconds as f64;
+    validate_oidc_lifetime_and_window(iat, exp, now, skew, options.max_lifetime_seconds as f64)?;
 
     let nbf = match payload.get("nbf") {
         None => None,
         Some(v) => {
-            let n = v.as_i64().ok_or(VerifyError::TokenNotYetValid)?;
-            if n > now.saturating_add(options.clock_skew_seconds) {
+            let n = parse_numeric_date(v).ok_or(VerifyError::TokenNotYetValid)?;
+            if n > now + skew {
                 return Err(VerifyError::TokenNotYetValid);
             }
             Some(n)
@@ -1146,6 +1173,30 @@ mod tests {
             verify_v2_assertion(&bad_scope, &keyring, &opts),
             Err(VerifyError::InsufficientScope)
         );
+
+        // Unicode displayName and identifier length parity (UTF-16 code units, not UTF-8 bytes).
+        // 54 CJK characters = 162 UTF-8 bytes (> 160), 54 UTF-16 code units (<= 160).
+        let cjk_name = "あ".repeat(54);
+        assert!(cjk_name.len() > MAX_DISPLAY_NAME_LENGTH);
+        assert!(cjk_name.encode_utf16().count() <= MAX_DISPLAY_NAME_LENGTH);
+        let unicode_sub = format!("u_{}", "é".repeat(150));
+        assert!(unicode_sub.len() > MAX_IDENTIFIER_LENGTH);
+        assert!(unicode_sub.encode_utf16().count() <= MAX_IDENTIFIER_LENGTH);
+        let unicode_ok = sign_v2(
+            &sk,
+            KID,
+            serde_json::to_string(&json!({
+                "sub": unicode_sub, "iss": ISSUER, "aud": AUD, "emailVerified": true,
+                "displayName": cjk_name, "iat": NOW, "exp": NOW + 300
+            }))
+            .unwrap()
+            .as_bytes(),
+        );
+        let mut unicode_opts = VerifyAssertionOptions::new(ISSUER, &[AUD]);
+        unicode_opts.now_seconds = Some(NOW + 10);
+        let verified_unicode = verify_v2_assertion(&unicode_ok, &keyring, &unicode_opts).unwrap();
+        assert_eq!(verified_unicode.claims.display_name.as_deref(), Some(cjk_name.as_str()));
+        assert_eq!(verified_unicode.claims.sub, unicode_sub);
     }
 
     #[test]
@@ -1235,6 +1286,32 @@ mod tests {
         assert_eq!(
             verify_oidc_id_token(&future_nbf, &keyring, &nbf_opts),
             Err(VerifyError::TokenNotYetValid)
+        );
+
+        // Fractional NumericDate timestamps emitted by signFederationIdToken are accepted.
+        let fractional_exp = (NOW as f64) + 300.5;
+        let fractional_nbf = (NOW as f64) + 0.25;
+        let fractional_tok = sign_jwt(
+            &sk,
+            &header,
+            serde_json::to_string(&json!({
+                "iss": ISSUER, "sub": "m1", "aud": "desktop-client",
+                "email_verified": true, "iat": NOW, "nbf": fractional_nbf, "exp": fractional_exp
+            }))
+            .unwrap()
+            .as_bytes(),
+        );
+        let verified_frac = verify_oidc_id_token(&fractional_tok, &keyring, &nbf_opts).unwrap();
+        assert_eq!(verified_frac.claims.exp, fractional_exp);
+        assert_eq!(verified_frac.claims.nbf, Some(fractional_nbf));
+
+        // Fractional exp just past window still expires accurately.
+        let mut frac_expired = nbf_opts;
+        frac_expired.clock_skew_seconds = 0;
+        frac_expired.now_seconds = Some(NOW + 301);
+        assert_eq!(
+            verify_oidc_id_token(&fractional_tok, &keyring, &frac_expired),
+            Err(VerifyError::TokenExpired)
         );
     }
 

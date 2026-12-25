@@ -135,8 +135,8 @@ fn verifies_ts_signed_oidc_id_token_and_rejects_mutations() {
     assert_eq!(verified.claims.email_verified, Some(true));
     assert_eq!(verified.claims.name.as_deref(), Some(id.expected_name.as_str()));
     assert_eq!(verified.claims.auth_time, Some(id.expected_auth_time));
-    assert_eq!(verified.claims.iat, id.expected_iat);
-    assert_eq!(verified.claims.exp, id.expected_exp);
+    assert_eq!(verified.claims.iat, id.expected_iat as f64);
+    assert_eq!(verified.claims.exp, id.expected_exp as f64);
 
     // Forged signature rejected.
     let forged = flip_last_segment_byte(&id.token);

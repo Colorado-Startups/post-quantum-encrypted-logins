@@ -158,8 +158,8 @@ impl fmt::Debug for LoopbackServer {
 
 impl LoopbackServer {
     /// Binds an ephemeral listener on `127.0.0.1:0`.
-    pub fn bind(config: LoopbackConfig) -> Result<Self, LoopbackError> {
-        validate_config(&config)?;
+    pub fn bind(mut config: LoopbackConfig) -> Result<Self, LoopbackError> {
+        validate_and_normalize_config(&mut config)?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let listener =
             TcpListener::bind(addr).map_err(|e| LoopbackError::BindFailed(e.to_string()))?;
@@ -220,7 +220,7 @@ fn has_ascii_control(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x1f || b == 0x7f)
 }
 
-fn validate_config(config: &LoopbackConfig) -> Result<(), LoopbackError> {
+fn validate_and_normalize_config(config: &mut LoopbackConfig) -> Result<(), LoopbackError> {
     let path = config.callback_path.as_str();
     if path.is_empty()
         || !path.starts_with('/')
@@ -231,6 +231,16 @@ fn validate_config(config: &LoopbackConfig) -> Result<(), LoopbackError> {
     {
         return Err(LoopbackError::InvalidConfig("invalid callback_path".to_owned()));
     }
+    let normalized = Url::parse(&format!("http://127.0.0.1{path}"))
+        .map_err(|_| LoopbackError::InvalidConfig("invalid callback_path".to_owned()))?;
+    let norm_path = normalized.path();
+    if norm_path.is_empty()
+        || !norm_path.starts_with('/')
+        || norm_path.len() > MAX_CALLBACK_PATH_LENGTH
+    {
+        return Err(LoopbackError::InvalidConfig("invalid callback_path".to_owned()));
+    }
+    config.callback_path = norm_path.to_owned();
     if config.timeout.is_zero() {
         return Err(LoopbackError::InvalidConfig("timeout must be greater than zero".to_owned()));
     }
@@ -611,5 +621,42 @@ mod tests {
             }),
             Err(LoopbackError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn normalizes_non_ascii_and_dot_segment_callback_paths() {
+        let s1 = LoopbackServer::bind(LoopbackConfig {
+            callback_path: "/café".to_owned(),
+            timeout: Duration::from_secs(5),
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+        })
+        .unwrap();
+        let p1 = s1.port();
+        assert_eq!(s1.redirect_uri(), format!("http://127.0.0.1:{p1}/caf%C3%A9"));
+        let h1 = std::thread::spawn(move || {
+            send_raw_request(
+                p1,
+                "GET /caf%C3%A9?code=ok1&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+        });
+        assert_eq!(s1.wait_for_callback("st1").unwrap().code(), "ok1");
+        assert!(h1.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+
+        let s2 = LoopbackServer::bind(LoopbackConfig {
+            callback_path: "/a/../callback".to_owned(),
+            timeout: Duration::from_secs(5),
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+        })
+        .unwrap();
+        let p2 = s2.port();
+        assert_eq!(s2.redirect_uri(), format!("http://127.0.0.1:{p2}/callback"));
+        let h2 = std::thread::spawn(move || {
+            send_raw_request(
+                p2,
+                "GET /callback?code=ok2&state=st2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+        });
+        assert_eq!(s2.wait_for_callback("st2").unwrap().code(), "ok2");
+        assert!(h2.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
     }
 }
