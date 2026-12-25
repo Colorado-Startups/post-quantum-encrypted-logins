@@ -11,7 +11,7 @@
 - **Passkeys & MFA (`packages/webauthn/`, `packages/totp/`):** WebAuthn L3 advertising COSE `-49` (`ML-DSA-65`), `-48` (`ML-DSA-44`), `-50` (`ML-DSA-87`) with `EdDSA`/`ES256` fallback, `ML-KEM-768` envelope-encrypted TOTP MFA, and single-use peppered recovery codes.
 - **OAuth 2.0/OIDC & AI Connectors (`packages/oauth/`, `packages/ai-connectors/`):** Zero-dependency WebCrypto OAuth 2.0/OIDC across 15 identity providers (PKCE `S256`, Apple `form_post` + ES256 JWT, Microsoft `tid`/`xms_edov` `nOAuth` guard, pre-hijacking defense, unverified-email deferral, zero persisted third-party tokens, atomic lockout-safe unlink) plus OAuth 2.1 PKCE `S256`/DCR (RFC 7591, RFC 8414, RFC 9728 PRM), 1-time pairing codes, per-app 1-click revoke, and split-auth `/mcp` guards across 20 AI apps.
 - **Federation (`packages/federation/`):** Cross-origin `ML-DSA-65` (`v2`) verified-member assertions (`X-CS-Verified-Session`) with `v1` HMAC-SHA256 dual-verify compatibility, strict `aud`/`exp`/`iss`/`emailVerified`/`sub` checks, `kid` rotation with capped HTTPS JWKS auto-refresh, and optional minimal OIDC federation (Discovery, JWKS, atomic single-use PKCE `S256` auth codes, `ML-DSA-65`/`ES256` ID tokens, scope-filtered `/userinfo`).
-- **Native Bridge & DO SQLite (planned PQ-7 to PQ-8):** Rust / Tauri 2 native OS Keychain auth (`crates/pq-auth-native`), and Durable Object SQLite storage parity adapter.
+- **Upcoming Roadmap (planned PQ-7 to PQ-14):** Cloudflare Durable Object SQLite adapter (`PQ-8`), pure-Rust native core with `ML-DSA-65` verifier and RFC 8252 loopback PKCE (`PQ-7`), TOTP/recovery-code HTTP handlers, passkey management, and `requireStepUp` middleware (`PQ-11`), OS Keychain / Credential Manager secret store and zero-WebView Tauri 2 IPC bridge (`PQ-9`), unified Worker router, account lifecycle, and scheduled cleanup (`PQ-12`), iOS `ASWebAuthenticationSession` / `ASAuthorizationController` and Windows Hello passkey bridges (`PQ-10`), zero-dep PQ keygen, batched D1 `pqe1` envelope rotation, and edge diagnostics (`PQ-13`), and runnable Worker example plus OIDC-provenance release pipeline (`PQ-14`).
 
 ## Cloudflare Workers + D1 Setup
 
@@ -33,4 +33,4 @@
 - [THREAT-MODEL.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/THREAT-MODEL.md): Trust boundaries, threats, mitigations, and accepted risks.
 - [SECURITY.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/SECURITY.md): Private vulnerability reporting and key-hygiene controls.
 - [AGENTS.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/AGENTS.md): Contributor rules, checks, and DCO/review workflow.
-- [Board #53](https://github.com/orgs/Colorado-Startups/projects/53): Public roadmap (PQ-1 through PQ-8).
+- [Board #53](https://github.com/orgs/Colorado-Startups/projects/53): Public roadmap (PQ-1 through PQ-14).

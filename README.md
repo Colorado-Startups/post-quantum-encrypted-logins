@@ -25,8 +25,14 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-4 | `packages/webauthn/`, `packages/totp/` | Done ([#6](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/6)) | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback), `ML-KEM-768` encrypted TOTP MFA & recovery codes (verified via Chrome DevTools virtual authenticator) |
 | PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
 | PQ-6 | `packages/federation/` | Done ([#11](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/11)) | Cross-origin `ML-DSA-65` verified-member assertions (`v2` + `v1` dual-verify, `kid` rotation) & optional minimal OIDC federation |
-| PQ-7 | `crates/pq-auth-native/` | Next | Rust / Tauri 2 native auth bridge (Mac, Windows, Linux, iOS Keychain / Credential Manager, zero WebView token exposure) |
-| PQ-8 | D1 & DO SQLite adapters | Planned | Durable Object SQLite storage parity adapter alongside D1 |
+| PQ-8 | `packages/cloudflare-do/` | Next (P0) | Cloudflare Durable Object SQLite (`SqlStorage`) adapter implementing `D1LikeDatabase` with full D1 parity |
+| PQ-7 | `crates/pq-auth-native/` | Next (P0) | Pure-Rust `ML-DSA-65` verifier, PKCE `S256`, RFC 8252 loopback server, and cross-language TS/Rust test vectors |
+| PQ-11 | `packages/totp/`, `packages/webauthn/` | Planned (P1) | TOTP MFA & recovery-code HTTP handlers, passkey management routes, and `requireStepUp` middleware |
+| PQ-9 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (P1) | OS Keychain / Credential Manager `SecretStore` and zero-WebView-exposure Tauri 2 auth IPC bridge |
+| PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Planned (P1) | Unified `createPqAuthRouter`, step-up account deletion/export, and scheduled expired-record cleanup |
+| PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (P2) | iOS `ASWebAuthenticationSession` / Universal Links, `ASAuthorizationController`, and Windows Hello passkey bridges |
+| PQ-13 | `packages/totp/`, `tools/`, `docs/` | Planned (P2) | Zero-dep PQ keygen CLI, batched D1 `pqe1` envelope rotation, and live edge PQ/JWKS diagnostics |
+| PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Planned (P2) | Runnable Cloudflare Worker example and tag-triggered npm OIDC provenance / `crates.io` release pipeline |
 
 ## Cloudflare Workers + D1 Quickstart
 
