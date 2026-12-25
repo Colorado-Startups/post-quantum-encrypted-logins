@@ -380,6 +380,11 @@ pub fn build_authorize_url(params: &AuthorizeUrlParams<'_>) -> Result<String, Pk
     {
         return Err(PkceError::InvalidNonce);
     }
+    for (key, _) in url.query_pairs() {
+        if RESERVED_AUTHORIZE_PARAMS.contains(&key.as_ref()) {
+            return Err(PkceError::ReservedQueryParam);
+        }
+    }
     for (key, _) in params.extra_params {
         if RESERVED_AUTHORIZE_PARAMS.contains(key) {
             return Err(PkceError::ReservedQueryParam);
@@ -546,5 +551,19 @@ mod tests {
             allow_http_loopback: false,
         });
         assert_eq!(err_reserved, Err(PkceError::ReservedQueryParam));
+
+        // Reserved OAuth query parameters already on authorization_endpoint are rejected.
+        let err_endpoint_reserved = build_authorize_url(&AuthorizeUrlParams {
+            authorization_endpoint: "https://auth.example.org/authorize?code_challenge_method=plain",
+            client_id: "desktop-app",
+            redirect_uri: "http://127.0.0.1:51234/callback",
+            scopes: &["openid"],
+            code_challenge: RFC7636_CHALLENGE,
+            state: "state-token-123",
+            nonce: None,
+            extra_params: &[],
+            allow_http_loopback: false,
+        });
+        assert_eq!(err_endpoint_reserved, Err(PkceError::ReservedQueryParam));
     }
 }

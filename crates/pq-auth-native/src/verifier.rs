@@ -13,7 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey};
 use serde_json::Value;
 
-use crate::{constant_time_eq_str, decode_base64url_canonical, encode_base64url};
+use crate::pkce::verify_nonce;
+use crate::{decode_base64url_canonical, encode_base64url};
 
 /// Encoded FIPS 204 `ML-DSA-65` public key size in bytes.
 pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
@@ -891,7 +892,7 @@ pub fn verify_oidc_id_token(
         let Some(ref actual_nonce) = nonce else {
             return Err(VerifyError::NonceMismatch);
         };
-        if !constant_time_eq_str(actual_nonce, expected_nonce) {
+        if !verify_nonce(expected_nonce, actual_nonce) {
             return Err(VerifyError::NonceMismatch);
         }
     }
@@ -1175,9 +1176,14 @@ mod tests {
         assert_eq!(verified.claims.sub, "member_99");
         assert_eq!(verified.claims.nonce.as_deref(), Some("nonce-abc-123"));
 
-        // Nonce mismatch.
+        // Nonce mismatch and empty expected_nonce fail closed.
         let mut bad_nonce_opts = opts;
         bad_nonce_opts.expected_nonce = Some("nonce-wrong");
+        assert_eq!(
+            verify_oidc_id_token(&id_token, &keyring, &bad_nonce_opts),
+            Err(VerifyError::NonceMismatch)
+        );
+        bad_nonce_opts.expected_nonce = Some("");
         assert_eq!(
             verify_oidc_id_token(&id_token, &keyring, &bad_nonce_opts),
             Err(VerifyError::NonceMismatch)
