@@ -24,6 +24,14 @@
     "./totp": {
       "types": "./dist/packages/totp/index.d.ts",
       "default": "./dist/packages/totp/index.js"
+    },
+    "./oauth": {
+      "types": "./dist/packages/oauth/index.d.ts",
+      "default": "./dist/packages/oauth/index.js"
+    },
+    "./ai-connectors": {
+      "types": "./dist/packages/ai-connectors/index.d.ts",
+      "default": "./dist/packages/ai-connectors/index.js"
     }
   },
   "files": [

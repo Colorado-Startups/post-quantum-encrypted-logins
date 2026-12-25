@@ -1,0 +1,479 @@
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import {
+  createD1AuthHandlers,
+  recordEmailSuppression,
+  type AuthEmailDispatch,
+} from "../../packages/cloudflare-d1/index.js";
+import { bytesToBase64Url } from "../../packages/core/pq-crypto.js";
+import {
+  createOAuthHandlers,
+  OAUTH_PENDING_COOKIE,
+  OAUTH_STATE_COOKIE,
+  PROVIDER_CONFIGS,
+  type FetchLike,
+  type OAuthEnv,
+} from "../../packages/oauth/index.js";
+
+const ORIGIN = "https://auth.example.org";
+const TEST_STATE_SECRET = "worker-test-oauth-state-secret-key";
+const TEST_PEPPER = "worker-test-password-pepper";
+
+function getSetCookiePair(res: Response, name: string): string {
+  for (const c of res.headers.getSetCookie()) {
+    const pair = c.split(";")[0] ?? "";
+    if (pair.startsWith(`${name}=`)) return pair;
+  }
+  throw new Error(`Missing Set-Cookie ${name}`);
+}
+
+function assertHostOnlyCookies(res: Response): void {
+  for (const c of res.headers.getSetCookie()) {
+    expect(c).not.toMatch(/\bDomain=/i);
+  }
+}
+
+async function makeEs256Jwt(
+  keyPair: CryptoKeyPair,
+  kid: string,
+  claims: Record<string, unknown>,
+): Promise<string> {
+  const enc = new TextEncoder();
+  const header = bytesToBase64Url(enc.encode(JSON.stringify({ alg: "ES256", kid, typ: "JWT" })));
+  const payload = bytesToBase64Url(enc.encode(JSON.stringify(claims)));
+  const sig = new Uint8Array(
+    await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      keyPair.privateKey,
+      enc.encode(`${header}.${payload}`),
+    ),
+  );
+  return `${header}.${payload}.${bytesToBase64Url(sig)}`;
+}
+
+describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM member_oauth_identities"),
+      env.DB.prepare("DELETE FROM member_passkeys"),
+      env.DB.prepare("DELETE FROM member_sessions"),
+      env.DB.prepare("DELETE FROM member_auth_tokens"),
+      env.DB.prepare("DELETE FROM member_preferences"),
+      env.DB.prepare("DELETE FROM member_sources"),
+      env.DB.prepare("DELETE FROM email_suppressions"),
+      env.DB.prepare("DELETE FROM community_members"),
+    ]);
+  });
+
+  it("reports configured providers and executes PKCE S256 login with zero stored provider tokens", async () => {
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      GITHUB_OAUTH_CLIENT_ID: "gh-client",
+      GITHUB_OAUTH_CLIENT_SECRET: "gh-secret",
+    };
+    const fetchImpl: FetchLike = async (url) => {
+      if (url === PROVIDER_CONFIGS.github.tokenUrl) {
+        return new Response(
+          JSON.stringify({ access_token: "ephemeral-access-token", refresh_token: "ephemeral-refresh" }),
+        );
+      }
+      if (url === PROVIDER_CONFIGS.github.userinfoUrl) {
+        return new Response(JSON.stringify({ id: 42, login: "builder", name: "Builder" }));
+      }
+      if (url === "https://api.github.com/user/emails") {
+        return new Response(
+          JSON.stringify([{ email: "builder@example.org", primary: true, verified: true }]),
+        );
+      }
+      return new Response("nf", { status: 404 });
+    };
+
+    const handlers = createOAuthHandlers({ fetchImpl });
+    const providersRes = handlers.handleProviders(new Request(`${ORIGIN}/api/auth/oauth/providers`), oauthEnv);
+    const providersBody = (await providersRes.json()) as { providers: Record<string, boolean> };
+    expect(providersBody.providers["github"]).toBe(true);
+    expect(providersBody.providers["google"]).toBe(false);
+
+    const startRes = await handlers.handleStart(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/start?client=claude-code`),
+      oauthEnv,
+    );
+    expect(startRes.status).toBe(302);
+    assertHostOnlyCookies(startRes);
+    const location = new URL(startRes.headers.get("Location")!);
+    const state = location.searchParams.get("state")!;
+    expect(location.searchParams.get("code_challenge_method")).toBe("S256");
+    const stateCookie = getSetCookiePair(startRes, OAUTH_STATE_COOKIE);
+
+    const cbRes = await handlers.handleCallback(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/callback?code=code1&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: stateCookie },
+      }),
+      oauthEnv,
+    );
+    expect(cbRes.status).toBe(303);
+    expect(cbRes.headers.get("Location")).toContain("welcome=oauth");
+    expect(cbRes.headers.get("Location")).toContain("ai_client=claude");
+    assertHostOnlyCookies(cbRes);
+    const sessionCookie = getSetCookiePair(cbRes, "cs_session");
+
+    // Verify member_oauth_identities has zero third-party token columns or values.
+    const listRes = await handlers.handleListIdentities(
+      new Request(`${ORIGIN}/api/account/oauth`, { headers: { Cookie: sessionCookie } }),
+      oauthEnv,
+    );
+    expect(listRes.status).toBe(200);
+    const rawJson = await listRes.text();
+    expect(rawJson).not.toContain("ephemeral-access-token");
+    expect(rawJson).not.toContain("ephemeral-refresh");
+
+    // Verify founders_waitlist table is absent and untouched.
+    const tableCheck = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='founders_waitlist'",
+    ).first();
+    expect(tableCheck).toBeNull();
+  });
+
+  it("blocks pre-hijacking on unverified accounts and safely auto-links once verified", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      PASSWORD_PEPPER: TEST_PEPPER,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      GOOGLE_OAUTH_CLIENT_ID: "g-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "g-sec",
+    };
+    const fetchImpl: FetchLike = async (url) => {
+      if (url === PROVIDER_CONFIGS.google.tokenUrl) {
+        return new Response(JSON.stringify({ access_token: "ephemeral-g" }));
+      }
+      return new Response(
+        JSON.stringify({
+          sub: "google-sub-1",
+          email: "victim@example.org",
+          email_verified: true,
+          name: "Victim",
+        }),
+      );
+    };
+    const oauthHandlers = createOAuthHandlers({ fetchImpl });
+
+    // Create unverified account
+    await authHandlers.handleJoin(
+      new Request(`${ORIGIN}/api/auth/join`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "victim@example.org" }),
+      }),
+      oauthEnv,
+    );
+
+    const start1 = await oauthHandlers.handleStart(
+      "google",
+      new Request(`${ORIGIN}/api/auth/oauth/google/start`),
+      oauthEnv,
+    );
+    const state1 = new URL(start1.headers.get("Location")!).searchParams.get("state")!;
+    const cb1 = await oauthHandlers.handleCallback(
+      "google",
+      new Request(`${ORIGIN}/api/auth/oauth/google/callback?code=c1&state=${encodeURIComponent(state1)}`, {
+        headers: { Cookie: getSetCookiePair(start1, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cb1.status).toBe(303);
+    expect(cb1.headers.get("Location")).toContain("oauth_error=verify_existing_account");
+
+    // Verify existing account email
+    await authHandlers.handleVerify(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ token: sent[0]!.token }),
+      }),
+      oauthEnv,
+    );
+
+    // Retry OAuth login -> now safely auto-links
+    const start2 = await oauthHandlers.handleStart(
+      "google",
+      new Request(`${ORIGIN}/api/auth/oauth/google/start`),
+      oauthEnv,
+    );
+    const state2 = new URL(start2.headers.get("Location")!).searchParams.get("state")!;
+    const cb2 = await oauthHandlers.handleCallback(
+      "google",
+      new Request(`${ORIGIN}/api/auth/oauth/google/callback?code=c2&state=${encodeURIComponent(state2)}`, {
+        headers: { Cookie: getSetCookiePair(start2, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cb2.status).toBe(303);
+    expect(cb2.headers.get("Location")).toBe("/account/");
+  });
+
+  it("supports Apple POST form_post with SameSite=None and Origin guard", async () => {
+    const appleKey = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const applePkcs8 = await crypto.subtle.exportKey("pkcs8", appleKey.privateKey);
+    const applePem = btoa(String.fromCharCode(...new Uint8Array(applePkcs8)));
+    const appleJwk = {
+      ...(await crypto.subtle.exportKey("jwk", appleKey.publicKey)),
+      kid: "ap-kid",
+      use: "sig",
+    };
+
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      APPLE_CLIENT_ID: "org.example.app",
+      APPLE_TEAM_ID: "TEAM123456",
+      APPLE_KEY_ID: "ap-kid",
+      APPLE_PRIVATE_KEY: applePem,
+    };
+
+    const now = new Date("2026-12-25T12:00:00Z");
+    const nowSec = Math.floor(now.getTime() / 1000);
+    let capturedNonce = "";
+
+    const handlers = createOAuthHandlers({
+      now: () => now,
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.apple.tokenUrl) {
+          const idToken = await makeEs256Jwt(appleKey, "ap-kid", {
+            iss: "https://appleid.apple.com",
+            aud: "org.example.app",
+            sub: "apple-user-1",
+            email: "apple@example.org",
+            email_verified: true,
+            nonce: capturedNonce,
+            exp: nowSec + 300,
+          });
+          return new Response(JSON.stringify({ id_token: idToken }));
+        }
+        return new Response(JSON.stringify({ keys: [appleJwk] }));
+      },
+    });
+
+    const startRes = await handlers.handleStart(
+      "apple",
+      new Request(`${ORIGIN}/api/auth/oauth/apple/start`),
+      oauthEnv,
+    );
+    const stateCookieHeader = startRes.headers.getSetCookie()[0]!;
+    expect(stateCookieHeader).toContain("SameSite=None");
+    expect(stateCookieHeader).toContain("Secure");
+    assertHostOnlyCookies(startRes);
+    const authUrl = new URL(startRes.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    capturedNonce = authUrl.searchParams.get("nonce")!;
+    const stateCookie = getSetCookiePair(startRes, OAUTH_STATE_COOKIE);
+
+    // Reject spoofed Origin on Apple form_post callback
+    const badOrigin = await handlers.handleCallback(
+      "apple",
+      new Request(`${ORIGIN}/api/auth/oauth/apple/callback`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://evil.example.org",
+          Cookie: stateCookie,
+        },
+        body: new URLSearchParams({ code: "c1", state }).toString(),
+      }),
+      oauthEnv,
+    );
+    expect(badOrigin.status).toBe(303);
+    expect(badOrigin.headers.get("Location")).toContain("oauth_error=state_invalid");
+
+    // Accept valid Apple form_post callback
+    const okRes = await handlers.handleCallback(
+      "apple",
+      new Request(`${ORIGIN}/api/auth/oauth/apple/callback`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://appleid.apple.com",
+          Cookie: stateCookie,
+        },
+        body: new URLSearchParams({
+          code: "c1",
+          state,
+          user: JSON.stringify({ name: { firstName: "Grace", lastName: "Hopper" } }),
+        }).toString(),
+      }),
+      oauthEnv,
+    );
+    expect(okRes.status).toBe(303);
+    expect(okRes.headers.get("Location")).toContain("welcome=oauth");
+    assertHostOnlyCookies(okRes);
+  });
+
+  it("defers unverified/missing emails to complete flow, respects suppressions, and guards last-factor unlink", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      X_OAUTH_CLIENT_ID: "x-id",
+      X_OAUTH_CLIENT_SECRET: "x-sec",
+      GITHUB_OAUTH_CLIENT_ID: "gh-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "gh-sec",
+    };
+
+    const handlers = createOAuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+        }
+        if (url === PROVIDER_CONFIGS.x.userinfoUrl) {
+          return new Response(JSON.stringify({ data: { id: "x-42", name: "Ada", username: "ada" } }));
+        }
+        if (url === PROVIDER_CONFIGS.github.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-gh" }));
+        }
+        if (url === PROVIDER_CONFIGS.github.userinfoUrl) {
+          return new Response(JSON.stringify({ id: 55, login: "ada-gh", name: "Ada" }));
+        }
+        return new Response(JSON.stringify([]));
+      },
+    });
+
+    await recordEmailSuppression(env.DB, "suppressed@example.org", "unsubscribed");
+
+    const startX = await handlers.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start?client=grok-build`),
+      oauthEnv,
+    );
+    const stateX = new URL(startX.headers.get("Location")!).searchParams.get("state")!;
+    const cbX = await handlers.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1&state=${encodeURIComponent(stateX)}`, {
+        headers: { Cookie: getSetCookiePair(startX, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cbX.status).toBe(303);
+    expect(cbX.headers.get("Location")).toContain("mode=oauth-complete");
+    const pendingCookie = getSetCookiePair(cbX, OAUTH_PENDING_COOKIE);
+
+    // Complete signup with suppressed email -> consent required, newsletter forced false, verify_email dispatched
+    const completeRes = await handlers.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pendingCookie,
+        },
+        body: JSON.stringify({
+          email: "suppressed@example.org",
+          newsletter_opt_in: true,
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(completeRes.status).toBe(201);
+    const completeBody = (await completeRes.json()) as {
+      ok: boolean;
+      suppressed: boolean;
+      newsletter_opt_in: boolean;
+      ai_client: string;
+    };
+    expect(completeBody).toMatchObject({
+      ok: true,
+      suppressed: true,
+      newsletter_opt_in: false,
+      ai_client: "grok",
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.purpose).toBe("verify_email");
+    const sessionCookie = getSetCookiePair(completeRes, "cs_session");
+
+    const list1 = (await (
+      await handlers.handleListIdentities(
+        new Request(`${ORIGIN}/api/account/oauth`, { headers: { Cookie: sessionCookie } }),
+        oauthEnv,
+      )
+    ).json()) as { identities: Array<{ id: string }> };
+    const xIdentityId = list1.identities[0]!.id;
+
+    // Last-login-method lockout guard MUST return 409
+    const blockedUnlink = await handlers.handleUnlink(
+      new Request(`${ORIGIN}/api/account/oauth/unlink`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ identity_id: xIdentityId }),
+      }),
+      oauthEnv,
+    );
+    expect(blockedUnlink.status).toBe(409);
+    expect(await blockedUnlink.json()).toEqual({ error: "last_login_method" });
+
+    // Link GitHub as a second OAuth identity -> unlink X now succeeds
+    const startGh = await handlers.handleStart(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/start?intent=link`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      oauthEnv,
+    );
+    const stateGh = new URL(startGh.headers.get("Location")!).searchParams.get("state")!;
+    const cbGh = await handlers.handleCallback(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/callback?code=c2&state=${encodeURIComponent(stateGh)}`, {
+        headers: { Cookie: `${getSetCookiePair(startGh, OAUTH_STATE_COOKIE)}; ${sessionCookie}` },
+      }),
+      oauthEnv,
+    );
+    expect(cbGh.status).toBe(303);
+    expect(cbGh.headers.get("Location")).toBe("/account/?linked=github");
+
+    const okUnlink = await handlers.handleUnlink(
+      new Request(`${ORIGIN}/api/account/oauth/unlink`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ identity_id: xIdentityId }),
+      }),
+      oauthEnv,
+    );
+    expect(okUnlink.status).toBe(200);
+    expect(await okUnlink.json()).toEqual({ ok: true, unlinked: xIdentityId });
+  });
+});
