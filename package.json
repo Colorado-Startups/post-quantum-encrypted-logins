@@ -32,6 +32,10 @@
     "./ai-connectors": {
       "types": "./dist/packages/ai-connectors/index.d.ts",
       "default": "./dist/packages/ai-connectors/index.js"
+    },
+    "./federation": {
+      "types": "./dist/packages/federation/index.d.ts",
+      "default": "./dist/packages/federation/index.js"
     }
   },
   "files": [

@@ -10,7 +10,8 @@
 - **Cloudflare D1 Auth (`packages/cloudflare-d1/`):** Join, magic-link, exact `100,000`-iter PBKDF2-SHA256 + `PASSWORD_PEPPER` password login, host-only cookies, same-origin CSRF checks, per-route rate limiting, and append-only `email_suppressions` ledger.
 - **Passkeys & MFA (`packages/webauthn/`, `packages/totp/`):** WebAuthn L3 advertising COSE `-49` (`ML-DSA-65`), `-48` (`ML-DSA-44`), `-50` (`ML-DSA-87`) with `EdDSA`/`ES256` fallback, `ML-KEM-768` envelope-encrypted TOTP MFA, and single-use peppered recovery codes.
 - **OAuth 2.0/OIDC & AI Connectors (`packages/oauth/`, `packages/ai-connectors/`):** Zero-dependency WebCrypto OAuth 2.0/OIDC across 15 identity providers (PKCE `S256`, Apple `form_post` + ES256 JWT, Microsoft `tid`/`xms_edov` `nOAuth` guard, pre-hijacking defense, unverified-email deferral, zero persisted third-party tokens, atomic lockout-safe unlink) plus OAuth 2.1 PKCE `S256`/DCR (RFC 7591, RFC 8414, RFC 9728 PRM), 1-time pairing codes, per-app 1-click revoke, and split-auth `/mcp` guards across 20 AI apps.
-- **Federation & Native Bridge (planned PQ-6 to PQ-8):** Cross-origin `ML-DSA-65` federation assertions, Rust / Tauri 2 native OS Keychain auth (`crates/pq-auth-native`), and Durable Object SQLite storage parity adapter.
+- **Federation (`packages/federation/`):** Cross-origin `ML-DSA-65` (`v2`) verified-member assertions (`X-CS-Verified-Session`) with `v1` HMAC-SHA256 dual-verify compatibility, strict `aud`/`exp`/`iss`/`emailVerified`/`sub` checks, `kid` rotation with capped HTTPS JWKS auto-refresh, and optional minimal OIDC federation (Discovery, JWKS, atomic single-use PKCE `S256` auth codes, `ML-DSA-65`/`ES256` ID tokens, scope-filtered `/userinfo`).
+- **Native Bridge & DO SQLite (planned PQ-7 to PQ-8):** Rust / Tauri 2 native OS Keychain auth (`crates/pq-auth-native`), and Durable Object SQLite storage parity adapter.
 
 ## Cloudflare Workers + D1 Setup
 
