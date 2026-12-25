@@ -146,6 +146,14 @@ export async function resolveOAuthCallbackIdentity(
       return { outcome: "linked", memberId: existingLink.member_id, identityId: existingLink.id };
     }
 
+    const linkedMember = await db
+      .prepare("SELECT email_verified_at FROM community_members WHERE id = ?")
+      .bind(existingLink.member_id)
+      .first<{ email_verified_at: string | null }>();
+    if (!linkedMember || linkedMember.email_verified_at === null) {
+      return { outcome: "error", code: "verify_existing_account" };
+    }
+
     await db.batch([
       db
         .prepare(
@@ -386,7 +394,6 @@ export async function completePendingOAuthSignup(
     newsletterOptIn?: boolean | undefined;
     aiClientId?: string | null | undefined;
     consentVersion?: string | undefined;
-    sessionTtlSeconds?: number | undefined;
     tokenTtlSeconds?: number | undefined;
     now?: Date | undefined;
   },
@@ -397,8 +404,7 @@ export async function completePendingOAuthSignup(
       aiClientId: string | null;
       suppressed: boolean;
       newsletterOptIn: boolean;
-      sessionToken: string;
-      sessionExpiresAt: string;
+      verificationRequired: true;
       verifyToken: string;
       verifyExpiresAt: string;
     }
@@ -439,7 +445,7 @@ export async function completePendingOAuthSignup(
         .prepare(
           `INSERT INTO community_members
              (id, email, password_hash, display_name, email_verified_at, consent_terms_at, consent_privacy_at, consent_version, resend_sync_status, created_at, updated_at, last_login_at)
-           VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL)`,
         )
         .bind(
           memberId,
@@ -449,7 +455,6 @@ export async function completePendingOAuthSignup(
           nowIso,
           consentVersion,
           syncStatus,
-          nowIso,
           nowIso,
           nowIso,
         ),
@@ -498,12 +503,6 @@ export async function completePendingOAuthSignup(
     input.tokenTtlSeconds ?? AUTH_TOKEN_TTL_SECONDS,
     now,
   );
-  const session = await createMemberSession(
-    db,
-    memberId,
-    now,
-    input.sessionTtlSeconds ?? SESSION_TTL_SECONDS,
-  );
   const row = await db
     .prepare("SELECT * FROM community_members WHERE id = ?")
     .bind(memberId)
@@ -525,7 +524,7 @@ export async function completePendingOAuthSignup(
         email_verified_at: null,
         has_password: false,
         created_at: nowIso,
-        last_login_at: nowIso,
+        last_login_at: null,
       };
 
   return {
@@ -534,8 +533,7 @@ export async function completePendingOAuthSignup(
     aiClientId,
     suppressed,
     newsletterOptIn,
-    sessionToken: session.token,
-    sessionExpiresAt: session.expiresAt,
+    verificationRequired: true,
     verifyToken: verify.token,
     verifyExpiresAt: verify.expiresAt,
   };

@@ -2,7 +2,9 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  confirmPasswordReset,
   createD1AuthHandlers,
+  createMemberSession,
   recordEmailSuppression,
   type AuthEmailDispatch,
 } from "../../packages/cloudflare-d1/index.js";
@@ -400,25 +402,52 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
       oauthEnv,
     );
     expect(completeRes.status).toBe(201);
+    const completeCookies = completeRes.headers.getSetCookie();
+    expect(completeCookies.every((c) => !c.startsWith("cs_session="))).toBe(true);
+    expect(completeCookies.every((c) => !c.startsWith("cs_logged_in="))).toBe(true);
     const completeBody = (await completeRes.json()) as {
       ok: boolean;
+      verification_required: boolean;
+      member: { id: string };
       suppressed: boolean;
       newsletter_opt_in: boolean;
       ai_client: string;
     };
     expect(completeBody).toMatchObject({
       ok: true,
+      verification_required: true,
       suppressed: true,
       newsletter_opt_in: false,
       ai_client: "grok",
     });
     expect(sent).toHaveLength(1);
     expect(sent[0]?.purpose).toBe("verify_email");
-    const sessionCookie = getSetCookiePair(completeRes, "cs_session");
+
+    // Re-running X OAuth callback before email verification must be rejected with verify_existing_account.
+    const startXUnverified = await handlers.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+      oauthEnv,
+    );
+    const stateXUnverified = new URL(startXUnverified.headers.get("Location")!).searchParams.get("state")!;
+    const cbXUnverified = await handlers.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1b&state=${encodeURIComponent(stateXUnverified)}`, {
+        headers: { Cookie: getSetCookiePair(startXUnverified, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cbXUnverified.status).toBe(303);
+    expect(cbXUnverified.headers.get("Location")).toContain("oauth_error=verify_existing_account");
+    expect(cbXUnverified.headers.getSetCookie().every((c) => !c.startsWith("cs_session="))).toBe(true);
+
+    // Seed a pre-verification session to verify both last-factor unlink guard and revocation on verify_email.
+    const seededPreSession = await createMemberSession(env.DB, completeBody.member.id);
+    const preSessionCookie = `cs_session=${seededPreSession.token}`;
 
     const list1 = (await (
       await handlers.handleListIdentities(
-        new Request(`${ORIGIN}/api/account/oauth`, { headers: { Cookie: sessionCookie } }),
+        new Request(`${ORIGIN}/api/account/oauth`, { headers: { Cookie: preSessionCookie } }),
         oauthEnv,
       )
     ).json()) as { identities: Array<{ id: string }> };
@@ -432,7 +461,7 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
           "Content-Type": "application/json",
           Origin: ORIGIN,
           "Sec-Fetch-Site": "same-origin",
-          Cookie: sessionCookie,
+          Cookie: preSessionCookie,
         },
         body: JSON.stringify({ identity_id: xIdentityId }),
       }),
@@ -440,6 +469,49 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
     );
     expect(blockedUnlink.status).toBe(409);
     expect(await blockedUnlink.json()).toEqual({ error: "last_login_method" });
+
+    // Redeeming verify_email revokes pre-verification session and issues a valid post-verification session.
+    const d1Auth = createD1AuthHandlers();
+    const verifiedRes = await d1Auth.handleVerify(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ token: sent[0]!.token, purpose: "verify_email" }),
+      }),
+      oauthEnv,
+    );
+    expect(verifiedRes.status).toBe(200);
+    expect(
+      (
+        await handlers.handleListIdentities(
+          new Request(`${ORIGIN}/api/account/oauth`, { headers: { Cookie: preSessionCookie } }),
+          oauthEnv,
+        )
+      ).status,
+    ).toBe(401);
+    const sessionCookie = getSetCookiePair(verifiedRes, "cs_session");
+
+    // Subsequent X OAuth login now succeeds once email is verified.
+    const startXVerified = await handlers.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+      oauthEnv,
+    );
+    const stateXVerified = new URL(startXVerified.headers.get("Location")!).searchParams.get("state")!;
+    const cbXVerified = await handlers.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1c&state=${encodeURIComponent(stateXVerified)}`, {
+        headers: { Cookie: getSetCookiePair(startXVerified, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cbXVerified.status).toBe(303);
+    expect(cbXVerified.headers.get("Location")).toBe("/account/");
+    getSetCookiePair(cbXVerified, "cs_session");
 
     // Link GitHub as a second OAuth identity -> unlink X now succeeds
     const startGh = await handlers.handleStart(
@@ -475,5 +547,235 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
     );
     expect(okUnlink.status).toBe(200);
     expect(await okUnlink.json()).toEqual({ ok: true, unlinked: xIdentityId });
+  });
+
+  it("purges attacker-planted unverified OAuth links on magic_login and password reset while preserving verified-member links", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      PASSWORD_PEPPER: TEST_PEPPER,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      X_OAUTH_CLIENT_ID: "x-id",
+      X_OAUTH_CLIENT_SECRET: "x-sec",
+    };
+    const d1Auth = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    let currentXId = "x-attacker-1";
+    const oauthHandlers = createOAuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+      fetchImpl: async (url) => {
+        if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+          return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+        }
+        return new Response(
+          JSON.stringify({ data: { id: currentXId, name: "X User", username: currentXId } }),
+        );
+      },
+    });
+
+    async function runPendingXSignup(email: string) {
+      const start = await oauthHandlers.handleStart(
+        "x",
+        new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+        oauthEnv,
+      );
+      const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+      const cb = await oauthHandlers.handleCallback(
+        "x",
+        new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1&state=${encodeURIComponent(state)}`, {
+          headers: { Cookie: getSetCookiePair(start, OAUTH_STATE_COOKIE) },
+        }),
+        oauthEnv,
+      );
+      const pendingCookie = getSetCookiePair(cb, OAUTH_PENDING_COOKIE);
+      const complete = await oauthHandlers.handleComplete(
+        new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: ORIGIN,
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: pendingCookie,
+          },
+          body: JSON.stringify({
+            email,
+            consent_terms: true,
+            consent_privacy: true,
+          }),
+        }),
+        oauthEnv,
+      );
+      expect(complete.status).toBe(201);
+      expect(complete.headers.getSetCookie().every((c) => !c.startsWith("cs_session="))).toBe(true);
+    }
+
+    // 1. Victim claims unverified X signup via magic_login -> attacker link & verify_email token purged.
+    currentXId = "x-attacker-1";
+    await runPendingXSignup("victim-magic@example.org");
+    const attackerVerifyToken = sent[sent.length - 1]!.token;
+
+    await d1Auth.handleLogin(
+      new Request(`${ORIGIN}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "victim-magic@example.org", mode: "magic" }),
+      }),
+      oauthEnv,
+    );
+    const magicToken = sent[sent.length - 1]!.token;
+    const magicRes = await d1Auth.handleVerify(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ token: magicToken, purpose: "magic_login" }),
+      }),
+      oauthEnv,
+    );
+    expect(magicRes.status).toBe(200);
+    expect(
+      (
+        await d1Auth.handleVerify(
+          new Request(`${ORIGIN}/api/auth/verify`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: ORIGIN,
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: JSON.stringify({ token: attackerVerifyToken, purpose: "verify_email" }),
+          }),
+          oauthEnv,
+        )
+      ).status,
+    ).toBe(400);
+
+    // Subsequent X login with attacker's subject must NOT authenticate as victim.
+    const startAfterMagic = await oauthHandlers.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start`),
+      oauthEnv,
+    );
+    const stateAfterMagic = new URL(startAfterMagic.headers.get("Location")!).searchParams.get("state")!;
+    const cbAfterMagic = await oauthHandlers.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c2&state=${encodeURIComponent(stateAfterMagic)}`, {
+        headers: { Cookie: getSetCookiePair(startAfterMagic, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cbAfterMagic.status).toBe(303);
+    expect(cbAfterMagic.headers.get("Location")).toContain("mode=oauth-complete");
+    expect(cbAfterMagic.headers.getSetCookie().every((c) => !c.startsWith("cs_session="))).toBe(true);
+
+    // 2. Victim claims unverified X signup via confirmPasswordReset -> attacker link purged.
+    currentXId = "x-attacker-2";
+    await runPendingXSignup("victim-reset@example.org");
+    await d1Auth.handlePasswordReset(
+      new Request(`${ORIGIN}/api/auth/reset`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "victim-reset@example.org" }),
+      }),
+      oauthEnv,
+    );
+    const resetConfirm = await confirmPasswordReset(
+      env.DB,
+      sent[sent.length - 1]!.token,
+      "victim-strong-passphrase-1",
+      TEST_PEPPER,
+    );
+    expect(resetConfirm.ok).toBe(true);
+    const purgedCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM member_oauth_identities WHERE provider_subject = ?",
+    )
+      .bind("x-attacker-2")
+      .first<{ cnt: number }>();
+    expect(purgedCount?.cnt).toBe(0);
+
+    // 3. Already-verified member who explicitly links X keeps it after magic_login and password reset.
+    const verifiedSession = getSetCookiePair(magicRes, "cs_session");
+    currentXId = "x-legit-link";
+    const startLink = await oauthHandlers.handleStart(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/start?intent=link`, {
+        headers: { Cookie: verifiedSession },
+      }),
+      oauthEnv,
+    );
+    const stateLink = new URL(startLink.headers.get("Location")!).searchParams.get("state")!;
+    const cbLink = await oauthHandlers.handleCallback(
+      "x",
+      new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c3&state=${encodeURIComponent(stateLink)}`, {
+        headers: { Cookie: `${getSetCookiePair(startLink, OAUTH_STATE_COOKIE)}; ${verifiedSession}` },
+      }),
+      oauthEnv,
+    );
+    expect(cbLink.headers.get("Location")).toBe("/account/?linked=x");
+
+    await d1Auth.handleLogin(
+      new Request(`${ORIGIN}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "victim-magic@example.org", mode: "magic" }),
+      }),
+      oauthEnv,
+    );
+    await d1Auth.handleVerify(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ token: sent[sent.length - 1]!.token, purpose: "magic_login" }),
+      }),
+      oauthEnv,
+    );
+    await d1Auth.handlePasswordReset(
+      new Request(`${ORIGIN}/api/auth/reset`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "victim-magic@example.org" }),
+      }),
+      oauthEnv,
+    );
+    await confirmPasswordReset(
+      env.DB,
+      sent[sent.length - 1]!.token,
+      "new-verified-passphrase-2",
+      TEST_PEPPER,
+    );
+    const legitCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM member_oauth_identities WHERE provider_subject = ?",
+    )
+      .bind("x-legit-link")
+      .first<{ cnt: number }>();
+    expect(legitCount?.cnt).toBe(1);
   });
 });
