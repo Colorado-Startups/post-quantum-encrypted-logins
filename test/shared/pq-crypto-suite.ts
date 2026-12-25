@@ -121,7 +121,14 @@ export function definePqCryptoSuite(runtimeName: string): void {
       it("supports v1 HMAC-SHA256 + v2 ML-DSA-65 dual-verify and zero-downtime rotation", async () => {
         const dsa1 = await generateMlDsa65KeyPair(true);
         const dsa2 = await generateMlDsa65KeyPair(true);
-        const hmacSecret = "test-hmac-v1-secret-material-32bytes";
+        const hmacSecret = crypto.getRandomValues(new Uint8Array(32));
+        const verifyOnlyHmacKey = await crypto.subtle.importKey(
+          "raw",
+          hmacSecret,
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["verify"],
+        );
         const now = 1_700_000_000;
 
         const keyring = {
@@ -129,7 +136,7 @@ export function definePqCryptoSuite(runtimeName: string): void {
             { kid: "dsa-1", publicKey: dsa1.publicKey },
             { kid: "dsa-2", publicKey: dsa2.publicKey },
           ],
-          hmacV1Keys: [{ kid: "hmac-1", secret: hmacSecret }],
+          hmacV1Keys: [{ kid: "hmac-1", secret: verifyOnlyHmacKey }],
         };
 
         const v1Token = await signTokenV1Hmac(
@@ -179,7 +186,7 @@ export function definePqCryptoSuite(runtimeName: string): void {
 
       it("rejects tampering, algorithm downgrade, wrong claims, and oversized tokens", async () => {
         const dsa = await generateMlDsa65KeyPair(true);
-        const hmacSecret = "test-hmac-downgrade-secret-32b";
+        const hmacSecret = crypto.getRandomValues(new Uint8Array(32));
         const now = 1_700_000_000;
         const keyring = {
           mlDsa65Keys: [{ kid: "dsa-1", publicKey: dsa.publicKey }],
@@ -272,6 +279,14 @@ export function definePqCryptoSuite(runtimeName: string): void {
           await verifyTokenDual(`v2.dsa-1.${nonJsonB64}.${sig}`, keyring, { nowSeconds: now }),
         ).toMatchObject({ ok: false, code: "INVALID_SIGNATURE" });
 
+        await expect(
+          signTokenV2(
+            { sub: "m_big", data: "x".repeat(12_000) },
+            keyEntry("dsa-1", dsa.privateKey),
+            { nowSeconds: now },
+          ),
+        ).rejects.toThrow();
+
         // Extra segment must be rejected as malformed.
         expect(await verifyTokenDual(`${token}.extra`, keyring, { nowSeconds: now })).toMatchObject({
           ok: false,
@@ -313,11 +328,31 @@ export function definePqCryptoSuite(runtimeName: string): void {
         );
         expect(decrypted).toBe(secret);
 
-        // Empty plaintext round-trip.
+        // Empty plaintext and leading U+FEFF round-trip.
+        const bomSecret = "\uFEFFleading-bom-value";
+        const bomEnv = await encryptEnvelope(bomSecret, { kid: "kem-1", publicKey: impPub });
+        expect(
+          await decryptEnvelopeToString(bomEnv, [keyEntry("kem-1", impPriv)]),
+        ).toBe(bomSecret);
+
         const emptyEnv = await encryptEnvelope("", { kid: "kem-1", publicKey: impPub });
-        expect(await decryptEnvelope(emptyEnv, [{ kid: "kem-1", privateKey: impPriv }])).toEqual(
+        expect(await decryptEnvelope(emptyEnv, [keyEntry("kem-1", impPriv)])).toEqual(
           new Uint8Array(0),
         );
+
+        // Enforce serialized envelope size limit during both encrypt and rotate.
+        await expect(
+          encryptEnvelope("a".repeat(256), { kid: "kem-1", publicKey: impPub }, { maxEnvelopeBytes: 1_800 }),
+        ).rejects.toThrow();
+        const shortKidEnv = await encryptEnvelope("hi", { kid: "a", publicKey: impPub });
+        await expect(
+          rotateEnvelope(
+            shortKidEnv,
+            [keyEntry("a", impPriv)],
+            { kid: "longer-recipient-kid-2026", publicKey: impPub },
+            { maxEnvelopeBytes: shortKidEnv.length + 4 },
+          ),
+        ).rejects.toThrow();
       });
 
       it("rotates envelopes cleanly and rejects tampering or cross-row AAD transplant", async () => {

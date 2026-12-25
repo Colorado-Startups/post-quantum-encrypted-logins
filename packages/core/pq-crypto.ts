@@ -35,7 +35,7 @@ const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 interface EncapsulationResult {
   ciphertext: ArrayBuffer;
@@ -319,6 +319,7 @@ export interface DualVerifyKeyring {
 export interface SignTokenOptions {
   nowSeconds?: number;
   ttlSeconds?: number;
+  maxTokenBytes?: number;
 }
 
 export interface VerifyTokenOptions {
@@ -406,7 +407,12 @@ export async function signTokenV2<T extends Record<string, unknown>>(
     signingKey.privateKey,
     textEncoder.encode(signingInput),
   );
-  return `${signingInput}.${bytesToBase64Url(new Uint8Array(sig))}`;
+  const token = `${signingInput}.${bytesToBase64Url(new Uint8Array(sig))}`;
+  const maxBytes = options?.maxTokenBytes ?? DEFAULT_MAX_TOKEN_BYTES;
+  if (token.length > maxBytes) {
+    throw new Error(`Signed token exceeds maximum allowed size (${maxBytes} bytes)`);
+  }
+  return token;
 }
 
 export async function signTokenV1Hmac<T extends Record<string, unknown>>(
@@ -420,7 +426,12 @@ export async function signTokenV1Hmac<T extends Record<string, unknown>>(
   const signingInput = `${TOKEN_VERSION_V1}.${hmacKey.kid}.${payloadB64}`;
   const key = await importHmacKey(hmacKey.secret, ["sign"]);
   const mac = await getSubtle().sign("HMAC", key, textEncoder.encode(signingInput));
-  return `${signingInput}.${bytesToBase64Url(new Uint8Array(mac))}`;
+  const token = `${signingInput}.${bytesToBase64Url(new Uint8Array(mac))}`;
+  const maxBytes = options?.maxTokenBytes ?? DEFAULT_MAX_TOKEN_BYTES;
+  if (token.length > maxBytes) {
+    throw new Error(`Signed token exceeds maximum allowed size (${maxBytes} bytes)`);
+  }
+  return token;
 }
 
 function failToken(code: TokenErrorCode, message: string): {
@@ -500,9 +511,15 @@ export async function verifyTokenDual<T extends Record<string, unknown>>(
     if (sigBytes.byteLength !== HMAC_SHA256_BYTES) {
       return failToken("INVALID_SIGNATURE", "Invalid v1 MAC length");
     }
-    const hmacKey = await importHmacKey(entry.secret, ["sign"]);
-    const expectedMac = new Uint8Array(await getSubtle().sign("HMAC", hmacKey, signingInput));
-    if (!constantTimeEqual(expectedMac, sigBytes)) {
+    const hmacKey = await importHmacKey(entry.secret, ["verify"]);
+    let valid: boolean;
+    if (hmacKey.usages.includes("verify")) {
+      valid = await getSubtle().verify("HMAC", hmacKey, sigBytes, signingInput);
+    } else {
+      const expectedMac = new Uint8Array(await getSubtle().sign("HMAC", hmacKey, signingInput));
+      valid = constantTimeEqual(expectedMac, sigBytes);
+    }
+    if (!valid) {
       return failToken("INVALID_SIGNATURE", "Invalid v1 MAC");
     }
     algorithm = PQ_ALGORITHMS.legacyMac;
@@ -575,6 +592,7 @@ export interface MlKem768DecryptionKey {
 
 export interface EnvelopeOptions {
   aad?: string;
+  maxEnvelopeBytes?: number;
 }
 
 export async function generateMlKem768KeyPair(extractable = true): Promise<CryptoKeyPair> {
@@ -760,7 +778,12 @@ export async function encryptEnvelope(
   const data = typeof plaintext === "string" ? textEncoder.encode(plaintext) : toOwnedBytes(plaintext);
 
   const aesCt = await subtle.encrypt({ name: "AES-GCM", iv, additionalData }, aesKey, data);
-  return `${ENVELOPE_VERSION}.${recipient.kid}.${kemCtB64}.${ivB64}.${bytesToBase64Url(new Uint8Array(aesCt))}`;
+  const envelope = `${ENVELOPE_VERSION}.${recipient.kid}.${kemCtB64}.${ivB64}.${bytesToBase64Url(new Uint8Array(aesCt))}`;
+  const maxBytes = options?.maxEnvelopeBytes ?? DEFAULT_MAX_ENVELOPE_BYTES;
+  if (envelope.length > maxBytes) {
+    throw new Error(`Envelope exceeds maximum allowed size (${maxBytes} bytes)`);
+  }
+  return envelope;
 }
 
 export async function decryptEnvelope(
@@ -769,7 +792,8 @@ export async function decryptEnvelope(
   options?: EnvelopeOptions,
 ): Promise<Uint8Array<ArrayBuffer>> {
   assertPostQuantumWebCryptoSupported();
-  if (typeof envelope !== "string" || envelope.length > DEFAULT_MAX_ENVELOPE_BYTES) {
+  const maxBytes = options?.maxEnvelopeBytes ?? DEFAULT_MAX_ENVELOPE_BYTES;
+  if (typeof envelope !== "string" || envelope.length > maxBytes) {
     throw new Error("Envelope is invalid or exceeds maximum allowed size");
   }
   const parts = envelope.split(".");
