@@ -185,4 +185,156 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
     expect(rejected.status).toBe(401);
     expect(await rejected.json()).toEqual({ error: "POST_QUANTUM_REQUIRED" });
   });
+
+  it("enforces handler requirePostQuantum on challenges minted by a hybrid handler and cross-checks rpId/origin without burning", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({ onSendAuthEmail: (d) => { sent.push(d); } });
+    const hybridHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+      requirePostQuantum: false,
+    });
+    const pqOnlyHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+      requirePostQuantum: true,
+    });
+    const otherRpHandlers = createWebAuthnHandlers({
+      rpId: "other.example.org",
+      rpName: "Other RP",
+      expectedOrigin: ORIGIN,
+      requirePostQuantum: false,
+    });
+    const otherOriginHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: "https://other.example.org",
+      requirePostQuantum: false,
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    await authHandlers.handleJoin(post("/api/auth/join", { email: "hybrid@example.org" }), authEnv);
+    const sessionCookie = getCookie(
+      await authHandlers.handleVerify(post("/api/auth/verify", { token: sent[0]!.token }), authEnv),
+      "cs_session",
+    );
+
+    // Hybrid handler mints registration challenge; PQ-only handler rejects classical ES256 registration.
+    const hybridRegOpts1 = (
+      (await (
+        await hybridHandlers.handleRegisterOptions(
+          post("/api/auth/passkey/register/options", {}, sessionCookie),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const es256Auth = await generateFixtureAuthenticator(COSE_ALG_ES256);
+    const es256Reg1 = await es256Auth.buildRegistrationResponse(hybridRegOpts1.challenge);
+    const pqRegRejected = await pqOnlyHandlers.handleRegisterVerify(
+      post("/api/auth/passkey/register/verify", { challenge: hybridRegOpts1.challenge, response: es256Reg1 }, sessionCookie),
+      authEnv,
+    );
+    expect(pqRegRejected.status).toBe(400);
+    expect(await pqRegRejected.json()).toEqual({ error: "POST_QUANTUM_REQUIRED" });
+
+    // Mismatched rpId and expectedOrigin reject registration challenge WITHOUT burning it.
+    const hybridRegOpts2 = (
+      (await (
+        await hybridHandlers.handleRegisterOptions(
+          post("/api/auth/passkey/register/options", {}, sessionCookie),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const es256Reg2 = await es256Auth.buildRegistrationResponse(hybridRegOpts2.challenge);
+
+    const wrongRpReg = await otherRpHandlers.handleRegisterVerify(
+      post("/api/auth/passkey/register/verify", { challenge: hybridRegOpts2.challenge, response: es256Reg2 }, sessionCookie),
+      authEnv,
+    );
+    expect(wrongRpReg.status).toBe(400);
+    expect(await wrongRpReg.json()).toEqual({ error: "invalid_challenge" });
+
+    const wrongOriginReg = await otherOriginHandlers.handleRegisterVerify(
+      new Request("https://other.example.org/api/auth/passkey/register/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://other.example.org",
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ challenge: hybridRegOpts2.challenge, response: es256Reg2 }),
+      }),
+      authEnv,
+    );
+    expect(wrongOriginReg.status).toBe(400);
+    expect(await wrongOriginReg.json()).toEqual({ error: "invalid_challenge" });
+
+    // Intended hybrid handler still succeeds with the unburned challenge.
+    const okReg = await hybridHandlers.handleRegisterVerify(
+      post("/api/auth/passkey/register/verify", { challenge: hybridRegOpts2.challenge, response: es256Reg2 }, sessionCookie),
+      authEnv,
+    );
+    expect(okReg.status).toBe(201);
+
+    // Hybrid handler mints authentication challenge; PQ-only handler rejects classical ES256 assertion.
+    const hybridAuthOpts1 = (
+      (await (
+        await hybridHandlers.handleAuthenticateOptions(
+          post("/api/auth/passkey/authenticate/options", {}),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const es256Assertion1 = await es256Auth.buildAssertionResponse(hybridAuthOpts1.challenge, 2);
+    const pqAuthRejected = await pqOnlyHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", { challenge: hybridAuthOpts1.challenge, response: es256Assertion1 }),
+      authEnv,
+    );
+    expect(pqAuthRejected.status).toBe(401);
+    expect(await pqAuthRejected.json()).toEqual({ error: "POST_QUANTUM_REQUIRED" });
+
+    // Mismatched rpId and expectedOrigin reject authentication challenge WITHOUT burning it.
+    const hybridAuthOpts2 = (
+      (await (
+        await hybridHandlers.handleAuthenticateOptions(
+          post("/api/auth/passkey/authenticate/options", {}),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const es256Assertion2 = await es256Auth.buildAssertionResponse(hybridAuthOpts2.challenge, 2);
+
+    const wrongRpAuth = await otherRpHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", { challenge: hybridAuthOpts2.challenge, response: es256Assertion2 }),
+      authEnv,
+    );
+    expect(wrongRpAuth.status).toBe(400);
+    expect(await wrongRpAuth.json()).toEqual({ error: "invalid_challenge" });
+
+    const wrongOriginAuth = await otherOriginHandlers.handleAuthenticateVerify(
+      new Request("https://other.example.org/api/auth/passkey/authenticate/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://other.example.org",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ challenge: hybridAuthOpts2.challenge, response: es256Assertion2 }),
+      }),
+      authEnv,
+    );
+    expect(wrongOriginAuth.status).toBe(400);
+    expect(await wrongOriginAuth.json()).toEqual({ error: "invalid_challenge" });
+
+    // Intended hybrid handler still succeeds with the unburned challenge.
+    const okAuth = await hybridHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", { challenge: hybridAuthOpts2.challenge, response: es256Assertion2 }),
+      authEnv,
+    );
+    expect(okAuth.status).toBe(200);
+  });
 });
