@@ -9,3 +9,14 @@ regexTarget = "secret"
 regexes = [
   '^X25519MLKEM768$',
 ]
+
+[[allowlists]]
+description = "Allow CryptoKey property references in PQ crypto shared test history"
+condition = "AND"
+paths = [
+  '^test/shared/pq-crypto-suite\.ts$',
+]
+regexTarget = "secret"
+regexes = [
+  '^(dsa|k)[12]\.privateKey$',
+]

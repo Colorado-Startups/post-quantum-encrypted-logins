@@ -48,6 +48,10 @@ function flipByteInBase64Url(segment: string, byteIndex = 0): string {
   return bytesToBase64Url(bytes);
 }
 
+function keyEntry(kid: string, privateKey: CryptoKey): { kid: string; privateKey: CryptoKey } {
+  return { kid, privateKey };
+}
+
 export function definePqCryptoSuite(runtimeName: string): void {
   describe(`pq-crypto (${runtimeName})`, () => {
     it("detects native post-quantum WebCrypto support", () => {
@@ -135,12 +139,12 @@ export function definePqCryptoSuite(runtimeName: string): void {
         );
         const v2Token1 = await signTokenV2(
           { sub: "m_1", iss: "https://auth.example", aud: "app-a" },
-          { kid: "dsa-1", privateKey: dsa1.privateKey },
+          keyEntry("dsa-1", dsa1.privateKey),
           { nowSeconds: now, ttlSeconds: 600 },
         );
         const v2Token2 = await signTokenV2(
           { sub: "m_2", iss: "https://auth.example", aud: "app-a" },
-          { kid: "dsa-2", privateKey: dsa2.privateKey },
+          keyEntry("dsa-2", dsa2.privateKey),
           { nowSeconds: now, ttlSeconds: 600 },
         );
 
@@ -245,12 +249,31 @@ export function definePqCryptoSuite(runtimeName: string): void {
           signTokenV2(protoPayload, { kid: "dsa-1", privateKey: dsa.privateKey }),
         ).rejects.toThrow();
 
-        const forgedProtoToken = await signTokenV2(
-          { sub: "ok" },
-          { kid: "dsa-1", privateKey: dsa.privateKey },
-          { nowSeconds: now },
+        // Sign raw JSON containing "__proto__" directly to prove verify-time rejection.
+        const enc = new TextEncoder();
+        const protoPayloadB64 = bytesToBase64Url(
+          enc.encode(`{"sub":"x","iat":${now},"exp":${now + 60},"__proto__":{"admin":true}}`),
         );
-        expect(await verifyTokenDual(`${forgedProtoToken}.extra`, keyring, { nowSeconds: now })).toMatchObject({
+        const protoSigningInput = `v2.dsa-1.${protoPayloadB64}`;
+        const protoSig = await crypto.subtle.sign(
+          PQ_ALGORITHMS.signing as AlgorithmIdentifier,
+          dsa.privateKey,
+          enc.encode(protoSigningInput),
+        );
+        const protoToken = `${protoSigningInput}.${bytesToBase64Url(new Uint8Array(protoSig))}`;
+        expect(await verifyTokenDual(protoToken, keyring, { nowSeconds: now })).toMatchObject({
+          ok: false,
+          code: "INVALID_PAYLOAD",
+        });
+
+        // Signature must be verified before decoding/parsing non-JSON payload.
+        const nonJsonB64 = bytesToBase64Url(enc.encode("not-json-at-all"));
+        expect(
+          await verifyTokenDual(`v2.dsa-1.${nonJsonB64}.${sig}`, keyring, { nowSeconds: now }),
+        ).toMatchObject({ ok: false, code: "INVALID_SIGNATURE" });
+
+        // Extra segment must be rejected as malformed.
+        expect(await verifyTokenDual(`${token}.extra`, keyring, { nowSeconds: now })).toMatchObject({
           ok: false,
           code: "MALFORMED_TOKEN",
         });
@@ -305,26 +328,26 @@ export function definePqCryptoSuite(runtimeName: string): void {
         const env1 = await encryptEnvelope("top-secret-seed", { kid: "kem-1", publicKey: k1.publicKey }, { aad });
         const env2 = await rotateEnvelope(
           env1,
-          [{ kid: "kem-1", privateKey: k1.privateKey }],
+          [keyEntry("kem-1", k1.privateKey)],
           { kid: "kem-2", publicKey: k2.publicKey },
           { aad },
         );
 
         expect(parseEnvelopeHeader(env2)).toEqual({ version: "pqe1", kid: "kem-2" });
         expect(
-          await decryptEnvelopeToString(env2, [{ kid: "kem-2", privateKey: k2.privateKey }], { aad }),
+          await decryptEnvelopeToString(env2, [keyEntry("kem-2", k2.privateKey)], { aad }),
         ).toBe("top-secret-seed");
 
         // Wrong AAD (cross-member ciphertext transplant) must fail.
         await expect(
-          decryptEnvelope(env2, [{ kid: "kem-2", privateKey: k2.privateKey }], {
+          decryptEnvelope(env2, [keyEntry("kem-2", k2.privateKey)], {
             aad: "member:m_99:totp_seed",
           }),
         ).rejects.toThrow();
 
         // Unknown kid must fail.
         await expect(
-          decryptEnvelope(env2, [{ kid: "kem-1", privateKey: k1.privateKey }], { aad }),
+          decryptEnvelope(env2, [keyEntry("kem-1", k1.privateKey)], { aad }),
         ).rejects.toThrow();
 
         const [ver, kid, kemCt, iv, aesCt] = env2.split(".") as [
@@ -345,10 +368,7 @@ export function definePqCryptoSuite(runtimeName: string): void {
           await expect(
             decryptEnvelope(
               tampered,
-              [
-                { kid: "kem-1", privateKey: k1.privateKey },
-                { kid: "kem-2", privateKey: k2.privateKey },
-              ],
+              [keyEntry("kem-1", k1.privateKey), keyEntry("kem-2", k2.privateKey)],
               { aad },
             ),
           ).rejects.toThrow();
