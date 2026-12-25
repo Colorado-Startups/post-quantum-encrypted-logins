@@ -1,0 +1,46 @@
+{
+  "name": "@colorado-startups/post-quantum-encrypted-logins",
+  "version": "0.1.0",
+  "description": "Open-source post-quantum encrypted logins SDK for Cloudflare Workers + D1 and native Mac, Windows, Linux, and iOS apps.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/packages/core/index.d.ts",
+      "default": "./dist/packages/core/index.js"
+    },
+    "./core": {
+      "types": "./dist/packages/core/index.d.ts",
+      "default": "./dist/packages/core/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "THREAT-MODEL.md",
+    "llms.txt"
+  ],
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Colorado-Startups/post-quantum-encrypted-logins.git"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:worker": "vitest run --project worker",
+    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.173.0"
+  }
+}

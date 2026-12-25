@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: SoulCraft-Org/bastion/.github/workflows/ci-standard.yml@0719662ec0229ad14c8d1aca4a5f2dfd4c954abf # v7.2.0 plus 45 commits (untagged)
+    with:
+      node-version: "26"
+      short: |
+        npm run typecheck
+        npm run build
+        npm run test:unit
+        npm audit --omit=dev --audit-level=high
+      standard-paths: |
+        packages/**
+        test/**
+        crates/**
+        package.json
+        package-lock.json
+        tsconfig*.json
+        vitest.config.ts
+        wrangler.jsonc
+        Cargo.toml
+        Cargo.lock
+        rust-toolchain.toml
+        rustfmt.toml
+      standard: |
+        npm run test:worker
+        rustup show active-toolchain
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+        cargo test --workspace --locked
+      timeout: 20

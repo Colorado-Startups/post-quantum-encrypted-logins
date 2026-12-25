@@ -1,0 +1,33 @@
+# post-quantum-encrypted-logins
+
+> Open-source Apache-2.0 SDK (`@colorado-startups/post-quantum-encrypted-logins`) for post-quantum encrypted authentication on Cloudflare Workers + D1 and native Mac, Windows, Linux, and iOS apps.
+
+## Architecture (5 Post-Quantum Layers)
+
+- **Edge TLS check:** Inspects `request.cf.tlsClientKeyExchangeGroup` for hybrid post-quantum `X25519MLKEM768` (observe or `426` enforce mode).
+- **Token signing (`v2`):** Native WebCrypto `ML-DSA-65` (FIPS 204) signatures with zero-downtime `v1` HMAC-SHA256 dual-verify migration.
+- **At-rest envelope encryption:** Native WebCrypto `ML-KEM-768` (FIPS 203) + `HKDF-SHA-256` + `AES-256-GCM` (`pqe1`) with AAD context binding for D1 secrets.
+- **Passkeys & MFA (planned PQ-4):** WebAuthn L3 advertising COSE `-49` (`ML-DSA-65`), `-48` (`ML-DSA-44`), `-50` (`ML-DSA-87`) with `ES256`/`EdDSA` fallback, plus encrypted TOTP and single-use recovery codes.
+- **OAuth/OIDC, AI Connectors & Native Bridge (planned PQ-5 to PQ-8):** 15-provider WebCrypto OAuth 2.0/OIDC, OAuth 2.1 PKCE/DCR for 20 AI apps, cross-origin `ML-DSA-65` federation assertions, and Rust / Tauri 2 native OS Keychain auth (`crates/pq-auth-native`).
+
+## Cloudflare Workers + D1 Setup
+
+- Requires `compatibility_flags = ["webcrypto_modern_algorithms"]` in `wrangler.jsonc`.
+- Zero custom lattice math or WASM fallbacks where native Workers WebCrypto provides the primitive.
+- Secrets (`PQ_SIGNING_SEED_V2`, `PQ_KEM_PRIVATE_SEED_V1`, `PASSWORD_PEPPER`) are stored only via `wrangler secret put`.
+- Compatible D1 auth tables: `community_members`, `member_sessions`, `member_auth_tokens`, `member_preferences`, `member_sources`, `email_suppressions`, `member_quests`, `member_oauth_identities`.
+- Strict tenant isolation: `founders_waitlist` and standalone tenant hosts remain strictly separate; cookies are host-only (`HttpOnly; Secure; SameSite=Lax; Path=/`, no `Domain=` attribute).
+
+## Native Targets
+
+- Mac, Windows, Linux: RFC 8252 `127.0.0.1` loopback PKCE with OS Keychain / Windows Credential Manager.
+- iOS: `ASWebAuthenticationSession` / Universal Links with iOS Keychain.
+- Tokens never cross into WebView JavaScript.
+
+## Documentation
+
+- [README.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/README.md): Overview, layers, quickstart, D1 schema compatibility, local dev commands.
+- [THREAT-MODEL.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/THREAT-MODEL.md): Trust boundaries, threats, mitigations, and accepted risks.
+- [SECURITY.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/SECURITY.md): Private vulnerability reporting and key-hygiene controls.
+- [AGENTS.md](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/blob/main/AGENTS.md): Contributor rules, checks, and DCO/review workflow.
+- [Board #53](https://github.com/orgs/Colorado-Startups/projects/53): Public roadmap (PQ-1 through PQ-8).

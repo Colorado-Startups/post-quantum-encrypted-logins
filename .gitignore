@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+.wrangler/
+.env
+.env.*
+*.local
+.DS_Store
+coverage/

@@ -1,0 +1,7 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pq-encrypted-logins-test",
+  "main": "test/worker/fixture-worker.ts",
+  "compatibility_date": "2026-08-15",
+  "compatibility_flags": ["webcrypto_modern_algorithms"]
+}

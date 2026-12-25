@@ -1,0 +1,54 @@
+# Threat Model
+
+**Scope:** `@colorado-startups/post-quantum-encrypted-logins` (TypeScript Cloudflare Workers + D1 packages and `crates/pq-auth-native`). Policy and reporting: [`SECURITY.md`](SECURITY.md).
+
+## Trust Boundaries
+
+```mermaid
+flowchart LR
+  U["Browser / AI Client"] -->|"TLS (X25519MLKEM768)"| W["Cloudflare Worker"]
+  N["Native App (Mac/Win/Linux/iOS)"] -->|"RFC 8252 loopback PKCE / ASWebAuth"| W
+  N --> K["OS Keychain / Credential Manager"]
+  W -->|"Envelope-encrypted (ML-KEM-768)"| D[("D1 Auth Tables")]
+  W -->|"Verified assertion (ML-DSA-65 v2)"| F["Companion App"]
+  W --> O["External OAuth 2.0 / OIDC IdPs"]
+  W -. "No shared tables, host-only cookies" .- T[("Isolated Tenant / Founders Guild")]
+```
+
+## Threats & Mitigations
+
+| Surface | Threat | Mitigation | Location |
+| --- | --- | --- | --- |
+| Client-to-edge transport | Harvest-now-decrypt-later (HNDL) TLS interception | Inspect `request.cf.tlsClientKeyExchangeGroup` for `X25519MLKEM768`; support `observe` and `enforce` (`426 Upgrade Required`) modes; document zone-level TLS policy for global enforcement | `packages/core/pq-crypto.ts` (PQ-2) |
+| Signed session & federation tokens | Forgery, quantum signature break, algorithm downgrade, key-id confusion | Versioned format `<ver>.<kid>.<payload>.<sig>`; `v2` checks only `ML-DSA-65` keys, `v1` checks only `HMAC-SHA256` keys when `allowV1 !== false`; version and `kid` bound in signed bytes; signature verified before JSON parsing; strict `exp`, `iat`, `aud`, `iss`, and prototype-key rejection | `packages/core/pq-crypto.ts` (PQ-2), `packages/federation/` (PQ-6) |
+| D1 secrets at rest (TOTP seeds, recovery metadata) | Database dump or cross-row/cross-column ciphertext transplant | `ML-KEM-768` + `HKDF-SHA-256` + `AES-256-GCM` (`pqe1` envelope); random 12-byte IV per encryption; AAD cryptographically binds version, `kid`, KEM ciphertext, IV, and caller context (e.g. `member:<id>:totp_seed`) | `packages/core/pq-crypto.ts` (PQ-2), `packages/totp/` (PQ-4) |
+| Key rotation & runtime exposure | Long-lived key compromise or accidental export | `kid`-indexed keyrings enable zero-downtime rotation (`rotateEnvelope`, dual-verify); imported private keys default to `extractable: false`; secrets injected via `wrangler secret put`, never committed to Git or `wrangler.jsonc` | `packages/core/pq-crypto.ts` (PQ-2), `SECURITY.md` |
+| Passwords & credential stuffing | Brute force on D1 dump | Exact `100,000`-iteration PBKDF2-SHA256 (matching `workerd` WebCrypto cap) over HMAC-SHA256 `PASSWORD_PEPPER` pre-hash + 16-byte random salt + constant-time compare | `packages/cloudflare-d1/` (PQ-3) |
+| Mutating auth routes | Cross-Site Request Forgery (CSRF) | Enforce `Sec-Fetch-Site: same-origin` and/or matching `Origin` on mutating routes; reject cross-site requests | `packages/cloudflare-d1/` (PQ-3) |
+| Sessions & magic-link / reset tokens | Session fixation, token replay, email enumeration | Fresh CSPRNG tokens stored only as SHA-256 digests; `HttpOnly; Secure; SameSite=Lax; Path=/` host-only cookie (no `Domain=`); atomic single-use consumption (`UPDATE ... WHERE consumed_at IS NULL AND expires_at > ? RETURNING`); neutral responses on magic-link and reset | `packages/cloudflare-d1/` (PQ-3) |
+| OAuth 2.0 / OIDC & AI connectors | Account pre-hijacking, token theft, last-factor lockout | PKCE `S256`, unverified-email deferral, zero persisted third-party OAuth access/refresh tokens in D1, atomic SQL lockout guards before unlinking the last factor | `packages/oauth/` & `packages/ai-connectors/` (PQ-5) |
+| Multi-tenant / Founders Guild boundary | Cross-boundary privilege escalation | Core auth tables (`COMPATIBLE_D1_AUTH_TABLES`) strictly exclude `founders_waitlist` and tenant-specific tables (`ISOLATED_TENANT_TABLES`); host-only cookies prevent subdomain bleed | `packages/core/types.ts` |
+| Native desktop & mobile apps | WebView XSS stealing session tokens; redirect interception | RFC 8252 `127.0.0.1` loopback PKCE (desktop), `ASWebAuthenticationSession` / Universal Links (iOS), OS Keychain / Credential Manager storage; tokens never enter WebView JS | `crates/pq-auth-native/` (PQ-7) |
+| Logs & error messages | Accidental PII, key, or token leakage | Verification returns structured error codes with zero token/secret material; callers must never log raw emails, passwords, tokens, cookies, or invite URLs | All packages |
+
+## Accepted Risks
+
+| Risk | Rationale & Compensating Control |
+| --- | --- |
+| `request.cf.tlsClientKeyExchangeGroup` only observes the client-to-Cloudflare edge leg | Workers execute after TLS termination and cannot upgrade a negotiated handshake in code. Pair Worker checks with zone TLS settings and origin PQ TLS monitoring |
+| `v1` HMAC-SHA256 dual-verify exists during migration | Required for zero-downtime rollout from existing classical tokens. Adopters disable `v1` with `allowV1: false` once clients rotate to `v2` (`ML-DSA-65`) |
+| `workerd` caps PBKDF2-SHA256 at `100,000` iterations | Compensated by mandatory HMAC-SHA256 `PASSWORD_PEPPER` pre-hash, per-route rate limits, Passkeys (PQ-4), and TOTP MFA (PQ-4) |
+| Classical `ES256`/`EdDSA` fallback in WebAuthn L3 (PQ-4) | Required while browsers and hardware authenticators complete `ML-DSA` (`COSE -49/-48/-50`) rollouts. `ML-DSA` algorithms are advertised first |
+| Deleted rows remain in D1 Time Travel restore windows | Platform backup behavior (up to 30 days on D1). Mitigated by `ML-KEM-768` envelope encryption, hashed tokens, and append-only `email_suppressions` |
+
+## Out of Scope
+
+- Custom lattice cryptography implementations or side-channel hardening of `workerd` BoringSSL internals (delegated to native platform WebCrypto).
+- Host-site UI copy, marketing newsletters, domain tables, or billing workflows.
+- Deployment secrets rotation schedules owned by adopting operators.
+
+## Changes
+
+| Date | Card / PR | Summary |
+| --- | --- | --- |
+| 2026-12-25 | PQ-1 | Initial threat model for `@colorado-startups/post-quantum-encrypted-logins` and `crates/pq-auth-native` |
