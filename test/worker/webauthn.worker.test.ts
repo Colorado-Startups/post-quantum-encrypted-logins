@@ -66,9 +66,19 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
     );
     expect(regOptsRes.status).toBe(200);
     const { options: regOpts } = (await regOptsRes.json()) as {
-      options: { challenge: string; pubKeyCredParams: Array<{ alg: number }> };
+      options: {
+        challenge: string;
+        pubKeyCredParams: Array<{ alg: number }>;
+        authenticatorSelection: {
+          residentKey: string;
+          requireResidentKey: boolean;
+          userVerification: string;
+        };
+      };
     };
     expect(regOpts.pubKeyCredParams.map((p) => p.alg)).toEqual([-49, -48, -50, -8, -7]);
+    expect(regOpts.authenticatorSelection.residentKey).toBe("required");
+    expect(regOpts.authenticatorSelection.requireResidentKey).toBe(true);
 
     const authenticator = await generateFixtureAuthenticator(COSE_ALG_ML_DSA_65);
     const regPayload = await authenticator.buildRegistrationResponse(regOpts.challenge);
@@ -104,7 +114,10 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
       authEnv,
     );
     expect(authOptsRes.status).toBe(200);
-    const { options: authOpts } = (await authOptsRes.json()) as { options: { challenge: string } };
+    const { options: authOpts } = (await authOptsRes.json()) as {
+      options: { challenge: string; allowCredentials?: unknown };
+    };
+    expect(authOpts.allowCredentials).toBeUndefined();
     const assertion = await authenticator.buildAssertionResponse(authOpts.challenge, 2);
     const authVerifyRes = await passkeyHandlers.handleAuthenticateVerify(
       post("/api/auth/passkey/authenticate/verify", {
