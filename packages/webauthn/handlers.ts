@@ -92,6 +92,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       userName: member.email,
       userDisplayName: member.display_name ?? member.email,
       requirePostQuantum: options.requirePostQuantum,
+      residentKey: "required",
       userVerification: options.requireUserVerification ? "required" : "preferred",
       excludeCredentialIds: existing.map((k) => k.credential_id),
     });

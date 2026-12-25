@@ -110,7 +110,6 @@ function startHarnessServer(port = 0) {
         publicKey: {
           ...authOpts,
           challenge: b64uToBuf(authOpts.challenge),
-          allowCredentials: [{ type: "public-key", id: b64uToBuf(pubCred.id) }],
         },
       });
       const authPayload = {
@@ -131,6 +130,8 @@ function startHarnessServer(port = 0) {
       const authVerify = await authVerifyRes.json();
       const summary = {
         advertisedAlgs: regOpts.pubKeyCredParams.map((p) => p.alg),
+        residentKey: regOpts.authenticatorSelection?.residentKey,
+        allowCredentialsCount: authOpts.allowCredentials?.length ?? 0,
         registration: regVerify,
         authentication: authVerify,
       };
@@ -163,6 +164,7 @@ function startHarnessServer(port = 0) {
           userId: "harness-user-1",
           userName: "harness@example.org",
           userDisplayName: "Harness User",
+          residentKey: "required",
         });
         challenges.set(opts.challenge, "registration");
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -374,7 +376,12 @@ async function main() {
         2,
       ),
     );
-    if (!result?.registration?.ok || !result?.authentication?.ok) {
+    if (
+      result?.residentKey !== "required" ||
+      result?.allowCredentialsCount !== 0 ||
+      !result?.registration?.ok ||
+      !result?.authentication?.ok
+    ) {
       process.exitCode = 1;
     }
     cdp.ws.close();
