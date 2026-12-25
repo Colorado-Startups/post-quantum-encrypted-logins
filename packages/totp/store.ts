@@ -36,7 +36,7 @@ export async function enrollMemberTotp(
 ): Promise<{ secretBase32: string; otpauthUri: string; encryptedSecret: string }> {
   const enrolled = await enrollEncryptedTotp(input);
   const nowIso = (input.now ?? new Date()).toISOString();
-  await db
+  const res = await db
     .prepare(
       `INSERT INTO member_totp_factors
          (member_id, encrypted_secret, algorithm, digits, period, verified_at, last_used_step, created_at, updated_at)
@@ -48,7 +48,8 @@ export async function enrollMemberTotp(
          period = excluded.period,
          verified_at = NULL,
          last_used_step = NULL,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at
+       WHERE member_totp_factors.verified_at IS NULL`,
     )
     .bind(
       input.memberId,
@@ -60,6 +61,9 @@ export async function enrollMemberTotp(
       nowIso,
     )
     .run();
+  if ((res.meta.changes ?? 0) === 0) {
+    throw new Error("Active verified TOTP factor already exists; disable it before re-enrolling");
+  }
   return {
     secretBase32: enrolled.secretBase32,
     otpauthUri: enrolled.otpauthUri,
