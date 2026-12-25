@@ -1,2 +1,86 @@
 # post-quantum-encrypted-logins
-Open-source post-quantum encrypted logins: Passkeys (WebAuthn ML-DSA ready), Authenticator Apps (TOTP + ML-KEM), OAuth/OIDC, all-20 AI App MCP connectors, and native Mac/Windows/Linux/iOS auth for Cloudflare Workers + D1. Apache-2.0.
+
+Open-source Apache-2.0 SDK (`@colorado-startups/post-quantum-encrypted-logins`) for post-quantum encrypted authentication on Cloudflare Workers + D1 and native Mac, Windows, Linux, and iOS apps.
+
+```mermaid
+flowchart TB
+  C["Browser / AI Client / Native App"] -->|"Layer 1: X25519MLKEM768 hybrid TLS"| E["Cloudflare Edge Worker"]
+  E -->|"Layer 2: ML-DSA-65 (FIPS 204) v2 tokens<br/>with v1 HMAC-SHA256 dual-verify"| S["Session & Federation Assertions"]
+  E -->|"Layer 3: ML-KEM-768 (FIPS 203) + HKDF-SHA-256 + AES-256-GCM"| D[("Cloudflare D1 Auth Tables")]
+  E -->|"Layer 4: WebAuthn L3 ML-DSA (-49/-48/-50) & TOTP"| M["Passkeys & MFA"]
+  E -->|"Layer 5: 15 OAuth/OIDC IdPs + 20 AI MCP connectors"| O["External Identity & AI Clients"]
+  N["crates/pq-auth-native (Mac / Win / Linux / iOS)"] -->|"RFC 8252 loopback PKCE + OS Keychain"| E
+  D -. "strict isolation (no shared tables, host-only cookies)" .- T[("Isolated Tenant / Founders Guild")]
+```
+
+## Layers & Roadmap
+
+Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projects/53).
+
+| Card | Package / Crate | Status | Scope |
+| --- | --- | --- | --- |
+| PQ-1 | Repo root, `.github/workflows/`, `crates/pq-auth-native/` | Current | Architecture, threat model, `llms.txt`, strict TS/Rust/secret-scan CI |
+| PQ-2 | `packages/core/pq-crypto.ts` | Next | `ML-DSA-65` signing (`v2` + `v1` dual-verify), `ML-KEM-768` + `AES-256-GCM` envelope encryption, `X25519MLKEM768` edge TLS check |
+| PQ-3 | `packages/cloudflare-d1/` | Planned | Join, magic-link, PBKDF2-SHA256 (`100,000` iter) + pepper password auth, sessions, CSRF, suppression ledger |
+| PQ-4 | `packages/webauthn/`, `packages/totp/` | Planned | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `ES256`/`EdDSA` fallback) & encrypted TOTP MFA (verified via Chrome DevTools MCP WebAuthn virtual authenticator) |
+| PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Planned | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
+| PQ-6 | `packages/federation/` | Planned | Cross-origin `ML-DSA-65` verified-member assertions (`v2`) & optional minimal OIDC federation |
+| PQ-7 | `crates/pq-auth-native/` | Planned | Rust / Tauri 2 native auth bridge (Mac, Windows, Linux, iOS Keychain / Credential Manager, zero WebView token exposure) |
+| PQ-8 | D1 & DO SQLite adapters | Planned | Durable Object SQLite storage parity adapter alongside D1 |
+
+## Cloudflare Workers + D1 Quickstart
+
+Enable native post-quantum WebCrypto algorithms in `wrangler.jsonc` (no custom lattice math or WASM fallback required where `workerd` provides native primitives):
+
+```jsonc
+{
+  "compatibility_date": "2026-08-15",
+  "compatibility_flags": ["webcrypto_modern_algorithms"]
+}
+```
+
+Manage signing and encapsulation keys exclusively as Worker secrets (never commit raw keys or place them in `wrangler.jsonc`):
+
+```bash
+wrangler secret put PQ_SIGNING_SEED_V2
+wrangler secret put PQ_KEM_PRIVATE_SEED_V1
+wrangler secret put PASSWORD_PEPPER
+```
+
+## D1 Auth Schema Compatibility & Tenant Isolation
+
+Designed to stay drop-in compatible with the `Colorado-Startups/website` D1 community auth schema while enforcing strict multi-tenant and Founders Guild isolation:
+
+| Boundary | Tables / Cookies | Rule |
+| --- | --- | --- |
+| Compatible core auth tables | `community_members`, `member_sessions`, `member_auth_tokens`, `member_preferences`, `member_sources`, `email_suppressions`, `member_quests`, `member_oauth_identities` | Exported as `COMPATIBLE_D1_AUTH_TABLES` in `packages/core` |
+| Isolated tenant / Founders Guild | `founders_waitlist`, standalone tenant hosts | Excluded from core auth tables (`ISOLATED_TENANT_TABLES`); never coupled or queried by core auth |
+| Session cookies | `cs_session` (`HttpOnly; Secure; SameSite=Lax; Path=/`), `cs_logged_in=1` presence hint | Host-only with no `Domain=` attribute so cookies never cross subdomains or tenants |
+
+## Native Targets
+
+`crates/pq-auth-native` provides the cross-platform Rust foundation for Mac, Windows, Linux, and iOS companion apps using RFC 8252 `127.0.0.1` loopback PKCE (desktop), `ASWebAuthenticationSession` / Universal Links (iOS), native OS Passkeys, and OS Keychain / Credential Manager storage so tokens never cross into WebView JavaScript.
+
+## Local Development
+
+Requires Node.js `>=26` and Rust `1.94.0` (with `clippy` and `rustfmt`).
+
+```bash
+npm ci
+npm run typecheck
+npm run build
+npm run test:unit
+npm run test:worker
+npm run check:rust
+```
+
+## Docs
+
+- [`AGENTS.md`](AGENTS.md) for contributor and coding-agent rules
+- [`THREAT-MODEL.md`](THREAT-MODEL.md) for trust boundaries, threats, and accepted risks
+- [`SECURITY.md`](SECURITY.md) for private vulnerability reporting and key hygiene
+- [`llms.txt`](llms.txt) for concise machine-readable AEO/SEO documentation
+
+## License
+
+[Apache-2.0](LICENSE)

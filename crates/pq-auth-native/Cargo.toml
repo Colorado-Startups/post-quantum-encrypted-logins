@@ -1,0 +1,10 @@
+[package]
+name = "pq-auth-native"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform native authentication bridge constants and primitives for Mac, Windows, Linux, and iOS."
+
+[dependencies]
