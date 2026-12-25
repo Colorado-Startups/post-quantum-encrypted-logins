@@ -1,4 +1,0 @@
-# Confirmed false positives on WebCrypto variable names (`kp1.privateKey`, `kp2.privateKey`)
-# in commit 06a552552ba8ee97ed8a40daa1e12e4f02ee54e1; fixed by destructuring in follow-up commit.
-06a552552ba8ee97ed8a40daa1e12e4f02ee54e1:test/shared/federation-suite.ts:generic-api-key:440
-06a552552ba8ee97ed8a40daa1e12e4f02ee54e1:test/shared/federation-suite.ts:generic-api-key:461
