@@ -53,3 +53,4 @@ flowchart LR
 | --- | --- | --- |
 | 2026-12-25 | PQ-1 (#1) | Initial threat model for `@colorado-startups/post-quantum-encrypted-logins` and `crates/pq-auth-native` |
 | 2026-12-25 | PQ-2 (#3) | Shipped native `ML-DSA-65` `v2`/`v1` dual-verify, `ML-KEM-768` + `HKDF-SHA-256` + `AES-256-GCM` (`pqe1`) envelope encryption with AAD binding and size limits, and `X25519MLKEM768` edge TLS inspection/enforcement (`packages/core/pq-crypto.ts`) |
+| 2026-12-25 | PQ-3 | Shipped Cloudflare D1 join, magic-link, exact `100,000`-iter PBKDF2-SHA256 + `PASSWORD_PEPPER` auth, host-only cookies, CSRF checks, rate limiting, append-only `email_suppressions`, and `founders_waitlist` isolation (`packages/cloudflare-d1/`) |

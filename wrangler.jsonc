@@ -3,5 +3,13 @@
   "name": "pq-encrypted-logins-test",
   "main": "test/worker/fixture-worker.ts",
   "compatibility_date": "2026-08-15",
-  "compatibility_flags": ["webcrypto_modern_algorithms"]
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pq-encrypted-logins-test-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
 }

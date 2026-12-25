@@ -21,7 +21,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | --- | --- | --- | --- |
 | PQ-1 | Repo root, `.github/workflows/`, `crates/pq-auth-native/` | Done ([#1](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/1)) | Architecture, threat model, `llms.txt`, strict TS/Rust/secret-scan CI |
 | PQ-2 | `packages/core/pq-crypto.ts` | Done ([#3](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/3)) | `ML-DSA-65` signing (`v2` + `v1` dual-verify), `ML-KEM-768` + `AES-256-GCM` envelope encryption, `X25519MLKEM768` edge TLS check |
-| PQ-3 | `packages/cloudflare-d1/` | Next | Join, magic-link, PBKDF2-SHA256 (`100,000` iter) + pepper password auth, sessions, CSRF, suppression ledger |
+| PQ-3 | `packages/cloudflare-d1/` | Done (this PR) | Join, magic-link, PBKDF2-SHA256 (`100,000` iter) + pepper password auth, host-only cookies, CSRF, rate limiting, append-only suppression ledger |
 | PQ-4 | `packages/webauthn/`, `packages/totp/` | Planned | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `ES256`/`EdDSA` fallback) & encrypted TOTP MFA (verified via Chrome DevTools MCP WebAuthn virtual authenticator) |
 | PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Planned | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
 | PQ-6 | `packages/federation/` | Planned | Cross-origin `ML-DSA-65` verified-member assertions (`v2`) & optional minimal OIDC federation |
