@@ -20,3 +20,26 @@ regexTarget = "secret"
 regexes = [
   '^(dsa|k)[12]\.privateKey$',
 ]
+
+[[allowlists]]
+description = "Allow TypeScript type import name MlKem768Recipient in totp store"
+condition = "AND"
+paths = [
+  '^packages/totp/store\.ts$',
+]
+regexTarget = "secret"
+regexes = [
+  '^MlKem768Recipient$',
+]
+
+[[allowlists]]
+description = "Allow CryptoKey property references in TOTP test fixtures"
+condition = "AND"
+paths = [
+  '^test/unit/totp\.test\.ts$',
+  '^test/worker/totp\.worker\.test\.ts$',
+]
+regexTarget = "secret"
+regexes = [
+  '^k[12]\.privateKey$',
+]

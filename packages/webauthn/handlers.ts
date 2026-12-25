@@ -28,6 +28,7 @@ import {
   type AuthenticationResponseJson,
   type RegistrationResponseJson,
 } from "./ceremony.js";
+import { isPostQuantumCoseAlg } from "./cose.js";
 import {
   consumeWebAuthnChallenge,
   createWebAuthnChallenge,
@@ -127,8 +128,14 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       return jsonResponse({ error: "invalid" }, 400);
     }
 
-    const challengeRow = await consumeWebAuthnChallenge(env.DB, challenge, "registration", getNow());
-    if (!challengeRow || challengeRow.member_id !== member.id) {
+    const challengeRow = await consumeWebAuthnChallenge(
+      env.DB,
+      challenge,
+      "registration",
+      getNow(),
+      member.id,
+    );
+    if (!challengeRow) {
       return jsonResponse({ error: "invalid_challenge" }, 400);
     }
 
@@ -215,6 +222,9 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     }
     const passkey = await getPasskeyById(env.DB, credId);
     if (!passkey) return jsonResponse({ error: "invalid_credentials" }, 401);
+    if (challengeRow.require_post_quantum === 1 && !isPostQuantumCoseAlg(passkey.cose_alg)) {
+      return jsonResponse({ error: "POST_QUANTUM_REQUIRED" }, 401);
+    }
 
     const verified = await verifyAuthenticationResponse({
       response: response as unknown as AuthenticationResponseJson,

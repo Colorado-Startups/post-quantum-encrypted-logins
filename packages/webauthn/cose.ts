@@ -337,8 +337,21 @@ export async function verifyCoseSignature(
       ownedData,
     );
   }
-  const p1363 =
-    signature.byteLength === 64 ? toOwnedBytes(signature) : derEcdsaSigToP1363(signature, 32);
+  let p1363: Uint8Array<ArrayBuffer>;
+  if (signature[0] === 0x30) {
+    try {
+      p1363 = derEcdsaSigToP1363(signature, 32);
+    } catch {
+      if (signature.byteLength !== 64) {
+        throw new Error("Invalid DER ECDSA signature");
+      }
+      p1363 = toOwnedBytes(signature);
+    }
+  } else if (signature.byteLength === 64) {
+    p1363 = toOwnedBytes(signature);
+  } else {
+    p1363 = derEcdsaSigToP1363(signature, 32);
+  }
   return await crypto.subtle.verify(
     { name: "ECDSA", hash: "SHA-256" },
     key,
