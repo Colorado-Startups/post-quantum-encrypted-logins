@@ -103,6 +103,8 @@ export async function resolveOAuthCallbackIdentity(
     intent: OAuthIntent;
     linkMemberId?: string | null | undefined;
     aiClientId?: string | null | undefined;
+    consentTerms?: boolean | undefined;
+    consentPrivacy?: boolean | undefined;
     consentVersion?: string | undefined;
     sessionTtlSeconds?: number | undefined;
     now?: Date | undefined;
@@ -110,7 +112,12 @@ export async function resolveOAuthCallbackIdentity(
 ): Promise<ResolveOAuthCallbackResult> {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
-  const consentVersion = input.consentVersion ?? DEFAULT_CONSENT_VERSION;
+  const consentTermsAt = input.consentTerms === true ? nowIso : null;
+  const consentPrivacyAt = input.consentPrivacy === true ? nowIso : null;
+  const consentVersion =
+    consentTermsAt || consentPrivacyAt
+      ? (input.consentVersion ?? DEFAULT_CONSENT_VERSION)
+      : null;
   const sessionTtl = input.sessionTtlSeconds ?? SESSION_TTL_SECONDS;
   const aiClient = resolveAiClientId(input.aiClientId);
   const { profile, intent } = input;
@@ -325,8 +332,8 @@ export async function resolveOAuthCallbackIdentity(
             email,
             profile.displayName,
             nowIso,
-            nowIso,
-            nowIso,
+            consentTermsAt,
+            consentPrivacyAt,
             consentVersion,
             syncStatus,
             nowIso,

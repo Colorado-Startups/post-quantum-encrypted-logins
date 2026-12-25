@@ -14,6 +14,7 @@ import {
   OAUTH_PENDING_COOKIE,
   OAUTH_STATE_COOKIE,
   PROVIDER_CONFIGS,
+  resolveOAuthCallbackIdentity,
   type FetchLike,
   type OAuthEnv,
 } from "../../packages/oauth/index.js";
@@ -834,5 +835,123 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
       .bind("nosender@example.org")
       .first();
     expect(row).toBeNull();
+  });
+
+  it("leaves consent columns NULL on first-time verified-email OAuth callback unless explicitly accepted", async () => {
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      GITHUB_OAUTH_CLIENT_ID: "gh-client",
+      GITHUB_OAUTH_CLIENT_SECRET: "gh-secret",
+    };
+    const fetchImpl: FetchLike = async (url) => {
+      if (url === PROVIDER_CONFIGS.github.tokenUrl) {
+        return new Response(JSON.stringify({ access_token: "ephemeral-access-token" }));
+      }
+      if (url === PROVIDER_CONFIGS.github.userinfoUrl) {
+        return new Response(JSON.stringify({ id: 901, login: "noconsent", name: "No Consent" }));
+      }
+      if (url === "https://api.github.com/user/emails") {
+        return new Response(
+          JSON.stringify([{ email: "noconsent@example.org", primary: true, verified: true }]),
+        );
+      }
+      return new Response("nf", { status: 404 });
+    };
+
+    const handlers = createOAuthHandlers({ fetchImpl });
+    const startRes = await handlers.handleStart(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/start`),
+      oauthEnv,
+    );
+    const state = new URL(startRes.headers.get("Location")!).searchParams.get("state")!;
+    const cbRes = await handlers.handleCallback(
+      "github",
+      new Request(`${ORIGIN}/api/auth/oauth/github/callback?code=code901&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: getSetCookiePair(startRes, OAUTH_STATE_COOKIE) },
+      }),
+      oauthEnv,
+    );
+    expect(cbRes.status).toBe(303);
+
+    const callbackRow = await env.DB.prepare(
+      "SELECT consent_terms_at, consent_privacy_at, consent_version FROM community_members WHERE email = ?",
+    )
+      .bind("noconsent@example.org")
+      .first<{
+        consent_terms_at: string | null;
+        consent_privacy_at: string | null;
+        consent_version: string | null;
+      }>();
+    expect(callbackRow).toEqual({
+      consent_terms_at: null,
+      consent_privacy_at: null,
+      consent_version: null,
+    });
+
+    // Explicit both flags record both timestamps and version.
+    const fixedNow = new Date("2026-12-25T15:00:00Z");
+    const bothRes = await resolveOAuthCallbackIdentity(env.DB, {
+      profile: {
+        provider: "github",
+        subject: "902",
+        username: "bothconsent",
+        displayName: "Both Consent",
+        email: "bothconsent@example.org",
+        emailVerified: true,
+      },
+      intent: "login",
+      consentTerms: true,
+      consentPrivacy: true,
+      consentVersion: "2026-12-25",
+      now: fixedNow,
+    });
+    expect(bothRes.outcome).toBe("authenticated");
+    const bothRow = await env.DB.prepare(
+      "SELECT consent_terms_at, consent_privacy_at, consent_version FROM community_members WHERE email = ?",
+    )
+      .bind("bothconsent@example.org")
+      .first<{
+        consent_terms_at: string | null;
+        consent_privacy_at: string | null;
+        consent_version: string | null;
+      }>();
+    expect(bothRow).toEqual({
+      consent_terms_at: fixedNow.toISOString(),
+      consent_privacy_at: fixedNow.toISOString(),
+      consent_version: "2026-12-25",
+    });
+
+    // Partial consent records only the accepted flag and version, leaving the other NULL.
+    const partialRes = await resolveOAuthCallbackIdentity(env.DB, {
+      profile: {
+        provider: "github",
+        subject: "903",
+        username: "partialconsent",
+        displayName: "Partial Consent",
+        email: "partialconsent@example.org",
+        emailVerified: true,
+      },
+      intent: "login",
+      consentTerms: true,
+      consentVersion: "2026-12-25",
+      now: fixedNow,
+    });
+    expect(partialRes.outcome).toBe("authenticated");
+    const partialRow = await env.DB.prepare(
+      "SELECT consent_terms_at, consent_privacy_at, consent_version FROM community_members WHERE email = ?",
+    )
+      .bind("partialconsent@example.org")
+      .first<{
+        consent_terms_at: string | null;
+        consent_privacy_at: string | null;
+        consent_version: string | null;
+      }>();
+    expect(partialRow).toEqual({
+      consent_terms_at: fixedNow.toISOString(),
+      consent_privacy_at: null,
+      consent_version: "2026-12-25",
+    });
   });
 });
