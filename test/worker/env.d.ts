@@ -4,11 +4,56 @@ declare module "cloudflare:test" {
     migrations: import("@cloudflare/vitest-plugin").D1Migration[],
     migrationsTableName?: string,
   ): Promise<void>;
+
+  export function runInDurableObject<T, O>(
+    stub: { readonly id: unknown },
+    callback: (
+      instance: O,
+      state: { storage: import("../../packages/cloudflare-do/index.js").DurableObjectStorageLike },
+    ) => T | Promise<T>,
+  ): Promise<T>;
 }
 
 declare module "cloudflare:workers" {
+  export class DurableObject<Env = unknown> {
+    protected readonly ctx: {
+      readonly storage: import("../../packages/cloudflare-do/index.js").DurableObjectStorageLike;
+      blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+    };
+    protected readonly env: Env;
+    constructor(
+      ctx: {
+        readonly storage: import("../../packages/cloudflare-do/index.js").DurableObjectStorageLike;
+        blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+      },
+      env: Env,
+    );
+  }
+
+  export interface DurableObjectIdLike {
+    toString(): string;
+    equals(other: DurableObjectIdLike): boolean;
+  }
+
+  export interface DurableObjectStubLike {
+    readonly id: DurableObjectIdLike;
+    getMigrationResult(): Promise<
+      import("../../packages/cloudflare-do/index.js").ApplyAuthMigrationsResult
+    >;
+    reapplyMigrations(): Promise<
+      import("../../packages/cloudflare-do/index.js").ApplyAuthMigrationsResult
+    >;
+  }
+
+  export interface DurableObjectNamespaceLike {
+    idFromName(name: string): DurableObjectIdLike;
+    get(id: DurableObjectIdLike): DurableObjectStubLike;
+    getByName(name: string): DurableObjectStubLike;
+  }
+
   export const env: {
     DB: import("../../packages/cloudflare-d1/index.js").D1LikeDatabase;
+    AUTH_DO: DurableObjectNamespaceLike;
     TEST_MIGRATIONS: import("@cloudflare/vitest-plugin").D1Migration[];
   };
 }
