@@ -1,3 +1,14 @@
+## Default Permission
+
+Default least-privilege permissions for the pq-auth-tauri Tauri 2 plugin.
+
+#### This default permission set includes the following:
+
+- `allow-pq-auth-start-login`
+- `allow-pq-auth-session-status`
+- `allow-pq-auth-logout`
+- `allow-pq-auth-fetch-authenticated`
+
 ## Permission Table
 
 <table>
@@ -107,19 +118,6 @@ Enables the pq_auth_start_login command without any pre-configured scope.
 <td>
 
 Denies the pq_auth_start_login command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`pq-auth-tauri:default`
-
-</td>
-<td>
-
-Default least-privilege permissions for the pq-auth-tauri Tauri 2 plugin.
 
 </td>
 </tr>

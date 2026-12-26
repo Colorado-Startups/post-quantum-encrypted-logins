@@ -508,3 +508,24 @@ fn supports_authorization_bearer_mode_and_enforces_origin_allowlist() {
         assert!(OriginAllowlist::new([bad]).is_err(), "expected error for allowlist entry '{bad}'");
     }
 }
+
+#[test]
+fn default_permission_file_uses_reserved_default_table() {
+    let content = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("permissions/default.toml"),
+    )
+    .unwrap();
+    assert!(content.contains("[default]"), "permissions/default.toml must declare [default]");
+    assert!(
+        !content.contains("[[set]]"),
+        "permissions/default.toml must not use [[set]] for the reserved default set"
+    );
+    for cmd_perm in [
+        "allow-pq-auth-start-login",
+        "allow-pq-auth-session-status",
+        "allow-pq-auth-logout",
+        "allow-pq-auth-fetch-authenticated",
+    ] {
+        assert!(content.contains(cmd_perm), "missing permission '{cmd_perm}' in default.toml");
+    }
+}

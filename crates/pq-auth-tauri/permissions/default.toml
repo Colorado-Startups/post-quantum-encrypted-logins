@@ -1,7 +1,6 @@
 "$schema" = "schemas/schema.json"
 
-[[set]]
-identifier = "default"
+[default]
 description = "Default least-privilege permissions for the pq-auth-tauri Tauri 2 plugin."
 permissions = [
   "allow-pq-auth-start-login",

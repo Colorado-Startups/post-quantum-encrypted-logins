@@ -306,11 +306,14 @@ impl fmt::Debug for TokenExchangeRequest<'_> {
 }
 
 /// Request parameters for a silent refresh-token grant.
+///
+/// Per RFC 6749 Section 6, `scopes` defaults to `None` to renew the original
+/// grant without requesting ungranted scopes.
 pub struct TokenRefreshRequest<'a> {
     pub token_endpoint: &'a str,
     pub client_id: &'a str,
     pub refresh_token: &'a str,
-    pub scopes: &'a [String],
+    pub scopes: Option<&'a [String]>,
 }
 
 impl fmt::Debug for TokenRefreshRequest<'_> {
@@ -525,7 +528,7 @@ where
         let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
         let now = self.clock.now_seconds()?;
         match self.load_and_maybe_refresh(now, false) {
-            Ok(Some(stored)) => Ok(SessionSummary::from_stored(&stored, now)),
+            Ok(Some((stored, fresh_now))) => Ok(SessionSummary::from_stored(&stored, fresh_now)),
             Ok(None) => Ok(SessionSummary::unauthenticated()),
             Err(_) => Ok(SessionSummary::unauthenticated()),
         }
@@ -535,13 +538,12 @@ where
     /// enforcing that the refreshed token subject matches the active member.
     pub fn refresh_session(&self) -> Result<SessionSummary, SessionError> {
         let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
-        let now = self.clock.now_seconds()?;
         let existing = self
             .store
             .load_session(&self.config.account_id)?
             .ok_or(SessionError::NotAuthenticated)?;
-        let refreshed = self.perform_refresh(&existing, now)?;
-        Ok(SessionSummary::from_stored(&refreshed, now))
+        let (refreshed, refreshed_now) = self.perform_refresh(&existing)?;
+        Ok(SessionSummary::from_stored(&refreshed, refreshed_now))
     }
 
     /// Revokes the session server-side (when `revocation_endpoint` is configured)
@@ -577,7 +579,7 @@ where
     pub fn verified_access_token(&self) -> Result<Zeroizing<String>, SessionError> {
         let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
         let now = self.clock.now_seconds()?;
-        let Some(stored) = self.load_and_maybe_refresh(now, true)? else {
+        let Some((stored, _fresh_now)) = self.load_and_maybe_refresh(now, true)? else {
             return Err(SessionError::NotAuthenticated);
         };
         Ok(Zeroizing::new(stored.access_token.clone()))
@@ -587,7 +589,7 @@ where
         &self,
         now: i64,
         propagate_verify_error: bool,
-    ) -> Result<Option<StoredSession>, SessionError> {
+    ) -> Result<Option<(StoredSession, i64)>, SessionError> {
         let Some(existing) = self.store.load_session(&self.config.account_id)? else {
             return Ok(None);
         };
@@ -595,20 +597,21 @@ where
         let needs_refresh =
             existing.expires_at <= now.saturating_add(self.config.refresh_leeway_seconds);
         if needs_refresh && existing.refresh_token.is_some() {
-            match self.perform_refresh(&existing, now) {
-                Ok(refreshed) => return Ok(Some(refreshed)),
+            match self.perform_refresh(&existing) {
+                Ok(pair) => return Ok(Some(pair)),
                 Err(SessionError::TransportFailed(msg)) => {
-                    // Fall back to existing token only on transient transport failure
-                    // and only while it remains cryptographically valid.
+                    // Use a fresh clock read after the failed network call so an
+                    // assertion that expired during the call is not accepted.
+                    let fallback_now = self.clock.now_seconds()?;
                     if self
                         .verify_assertion_token(
                             &existing.access_token,
                             Some(&existing.member_id),
-                            now,
+                            fallback_now,
                         )
                         .is_ok()
                     {
-                        return Ok(Some(existing));
+                        return Ok(Some((existing, fallback_now)));
                     }
                     if propagate_verify_error {
                         return Err(SessionError::TransportFailed(msg));
@@ -626,7 +629,7 @@ where
         }
 
         match self.verify_assertion_token(&existing.access_token, Some(&existing.member_id), now) {
-            Ok(_) => Ok(Some(existing)),
+            Ok(_) => Ok(Some((existing, now))),
             Err(err) => {
                 if propagate_verify_error {
                     Err(err)
@@ -640,19 +643,23 @@ where
     fn perform_refresh(
         &self,
         existing: &StoredSession,
-        now: i64,
-    ) -> Result<StoredSession, SessionError> {
+    ) -> Result<(StoredSession, i64), SessionError> {
         let refresh_token =
             existing.refresh_token.as_deref().ok_or(SessionError::RefreshUnavailable)?;
         let response = self.transport.refresh_token(&TokenRefreshRequest {
             token_endpoint: &self.config.token_endpoint,
             client_id: &self.config.client_id,
             refresh_token,
-            scopes: &self.config.scopes,
+            // Omit `scope` per RFC 6749 Section 6 so refresh renews the original grant.
+            scopes: None,
         })?;
-        let stored = self.verify_and_build_session(&response, Some(existing), None, now)?;
+        // Read the clock AFTER the transport returns so a rotated assertion issued
+        // during the refresh call is never falsely rejected as TokenFromFuture.
+        let refreshed_now = self.clock.now_seconds()?;
+        let stored =
+            self.verify_and_build_session(&response, Some(existing), None, refreshed_now)?;
         self.store.store_session(&self.config.account_id, &stored)?;
-        Ok(stored)
+        Ok((stored, refreshed_now))
     }
 
     fn verify_assertion_token(
@@ -728,6 +735,8 @@ where
             verified_assertion.claims.scopes
         } else if let Some(ref scope_str) = response.scope {
             scope_str.split_whitespace().map(ToOwned::to_owned).collect()
+        } else if let Some(prev) = existing {
+            prev.scopes.clone()
         } else {
             self.config.scopes.clone()
         };
@@ -1492,5 +1501,206 @@ mod tests {
 
         assert_eq!(login_handle.join().unwrap(), Err(SessionError::LoginCancelled));
         assert!(!mgr.store().contains(DEFAULT_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn refresh_uses_post_response_clock_with_zero_skew() {
+        struct AdvancingRefreshTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+            browser: LoopbackBrowser,
+        }
+        impl AuthHttpTransport for AdvancingRefreshTransport {
+            fn exchange_code(
+                &self,
+                _request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                let nonce = self.browser.captured_nonce.lock().unwrap().clone();
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(
+                        &self.sk,
+                        "member_42",
+                        now,
+                        now + 300,
+                    )),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-v1".to_owned())),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        "member_42",
+                        nonce.as_deref(),
+                        now,
+                        now + 300,
+                    ))),
+                    scope: Some("openid profile email".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                _request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                // Simulate clock advancing by 2s during the refresh HTTP round trip.
+                let next = self.clock.now_seconds()? + 2;
+                self.clock.set(next);
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(
+                        &self.sk,
+                        "member_42",
+                        next,
+                        next + 300,
+                    )),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-v2".to_owned())),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        "member_42",
+                        None,
+                        next,
+                        next + 300,
+                    ))),
+                    scope: None,
+                })
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let browser = LoopbackBrowser::default();
+        let mut cfg = base_config();
+        cfg.clock_skew_seconds = 0;
+        let mgr = SessionManager::with_clock(
+            cfg,
+            keyring,
+            InMemorySecretStore::new(),
+            AdvancingRefreshTransport { sk, clock: clock.clone(), browser: browser.clone() },
+            browser,
+            clock.clone(),
+        )
+        .unwrap();
+        assert!(mgr.start_login().unwrap().authenticated);
+
+        clock.set(START_TIME + 250);
+        let refreshed = mgr.refresh_session().unwrap();
+        assert!(refreshed.authenticated);
+        assert_eq!(refreshed.expires_at, Some(START_TIME + 552));
+        let stored = mgr.store().load_session(DEFAULT_ACCOUNT_ID).unwrap().unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-v2"));
+    }
+
+    #[test]
+    fn refresh_omits_scope_and_preserves_narrowed_granted_scopes() {
+        struct NarrowScopeTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+            browser: LoopbackBrowser,
+            saw_refresh_scopes: Arc<Mutex<Option<bool>>>,
+        }
+        impl AuthHttpTransport for NarrowScopeTransport {
+            fn exchange_code(
+                &self,
+                _request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                let nonce = self.browser.captured_nonce.lock().unwrap().clone();
+                // Config requests ["openid", "profile", "email"]; issuer grants only ["openid", "profile"].
+                let payload = json!({
+                    "sub": "member_42",
+                    "iss": ISSUER,
+                    "aud": AUDIENCE,
+                    "emailVerified": true,
+                    "scopes": ["openid", "profile"],
+                    "iat": now,
+                    "exp": now + 300
+                });
+                let payload_b64 =
+                    encode_base64url(serde_json::to_string(&payload).unwrap().as_bytes());
+                let input = format!("v2.{KID}.{payload_b64}");
+                let sig = self.sk.sign(input.as_bytes()).encode();
+                let access = format!("{input}.{}", encode_base64url(sig.as_slice()));
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(access),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-narrow-1".to_owned())),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        "member_42",
+                        nonce.as_deref(),
+                        now,
+                        now + 300,
+                    ))),
+                    scope: Some("openid profile".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                *self.saw_refresh_scopes.lock().unwrap() = Some(request.scopes.is_some());
+                let now = self.clock.now_seconds()?;
+                let payload = json!({
+                    "sub": "member_42",
+                    "iss": ISSUER,
+                    "aud": AUDIENCE,
+                    "emailVerified": true,
+                    "iat": now,
+                    "exp": now + 300
+                });
+                let payload_b64 =
+                    encode_base64url(serde_json::to_string(&payload).unwrap().as_bytes());
+                let input = format!("v2.{KID}.{payload_b64}");
+                let sig = self.sk.sign(input.as_bytes()).encode();
+                let access = format!("{input}.{}", encode_base64url(sig.as_slice()));
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(access),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-narrow-2".to_owned())),
+                    id_token: None,
+                    scope: None,
+                })
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let browser = LoopbackBrowser::default();
+        let saw_refresh_scopes = Arc::new(Mutex::new(None));
+        let mgr = SessionManager::with_clock(
+            base_config(),
+            keyring,
+            InMemorySecretStore::new(),
+            NarrowScopeTransport {
+                sk,
+                clock: clock.clone(),
+                browser: browser.clone(),
+                saw_refresh_scopes: saw_refresh_scopes.clone(),
+            },
+            browser,
+            clock.clone(),
+        )
+        .unwrap();
+        assert!(mgr.start_login().unwrap().authenticated);
+
+        let refreshed = mgr.refresh_session().unwrap();
+        assert!(refreshed.authenticated);
+        assert_eq!(*saw_refresh_scopes.lock().unwrap(), Some(false));
+        let stored = mgr.store().load_session(DEFAULT_ACCOUNT_ID).unwrap().unwrap();
+        assert_eq!(stored.scopes, vec!["openid".to_owned(), "profile".to_owned()]);
     }
 }

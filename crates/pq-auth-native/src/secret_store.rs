@@ -27,6 +27,21 @@ pub const MAX_STORED_SESSION_BYTES: usize = 64 * 1024;
 /// Maximum length of a secret store `service` or `account` identifier.
 pub const MAX_STORE_KEY_LENGTH: usize = 128;
 
+/// Maximum per-entry credential blob size enforced by Windows Credential Manager.
+#[cfg(any(test, all(feature = "os-keychain", target_os = "windows")))]
+const WINDOWS_CREDENTIAL_MAX_BYTES: usize = 2_560;
+
+/// Maximum raw payload bytes placed into a single credential chunk.
+#[cfg(any(test, all(feature = "os-keychain", target_os = "windows")))]
+const CHUNK_PAYLOAD_BYTES: usize = 2_048;
+
+/// Maximum number of chunks permitted for a single stored session payload.
+#[cfg(any(test, all(feature = "os-keychain", target_os = "windows")))]
+const MAX_CHUNKS: usize = 40;
+
+#[cfg(any(test, all(feature = "os-keychain", target_os = "windows")))]
+const CHUNK_MANIFEST_VERSION: u8 = 1;
+
 /// Errors returned by [`SecretStore`] operations.
 ///
 /// Variants never carry raw token, refresh token, ID token, or email values.
@@ -353,6 +368,238 @@ impl SecretStore for InMemorySecretStore {
     }
 }
 
+#[cfg(any(test, all(feature = "os-keychain", target_os = "windows")))]
+mod chunked {
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    use super::{
+        CHUNK_MANIFEST_VERSION, CHUNK_PAYLOAD_BYTES, MAX_CHUNKS, MAX_STORED_SESSION_BYTES,
+        SecretStoreError, WINDOWS_CREDENTIAL_MAX_BYTES,
+    };
+    use crate::constant_time_eq_str;
+
+    /// Low-level key/value credential backend used to split oversized session
+    /// payloads across entries (e.g. Windows Credential Manager's 2,560-byte cap).
+    pub(super) trait RawSecretBackend {
+        fn set_raw(&self, key: &str, value: &[u8]) -> Result<(), SecretStoreError>;
+        fn get_raw(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError>;
+        fn delete_raw(&self, key: &str) -> Result<(), SecretStoreError>;
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChunkManifest {
+        v: u8,
+        g: String,
+        n: u16,
+        len: usize,
+        sha256: String,
+    }
+
+    fn to_lower_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        to_lower_hex(&digest)
+    }
+
+    fn generate_generation_id() -> Result<String, SecretStoreError> {
+        let mut buf = [0u8; 16];
+        getrandom::fill(&mut buf)
+            .map_err(|_| SecretStoreError::StorageFailure("CSPRNG unavailable".to_owned()))?;
+        Ok(to_lower_hex(&buf))
+    }
+
+    fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+        s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn chunk_key(account: &str, generation: &str, index: u16) -> String {
+        format!("{account}.pqchunk.{generation}.{index}")
+    }
+
+    fn validate_manifest(m: &ChunkManifest) -> Result<(), SecretStoreError> {
+        if m.v != CHUNK_MANIFEST_VERSION {
+            return Err(SecretStoreError::InvalidPayload(
+                "unsupported chunk manifest version".to_owned(),
+            ));
+        }
+        if !is_lower_hex(&m.g, 32) {
+            return Err(SecretStoreError::InvalidPayload("invalid chunk generation id".to_owned()));
+        }
+        if m.n == 0 || usize::from(m.n) > MAX_CHUNKS {
+            return Err(SecretStoreError::InvalidPayload("invalid chunk count".to_owned()));
+        }
+        if m.len == 0 || m.len > MAX_STORED_SESSION_BYTES {
+            return Err(SecretStoreError::InvalidPayload(
+                "invalid chunked payload size".to_owned(),
+            ));
+        }
+        if !is_lower_hex(&m.sha256, 64) {
+            return Err(SecretStoreError::InvalidPayload(
+                "invalid chunk manifest digest".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_manifest(
+        backend: &dyn RawSecretBackend,
+        account: &str,
+    ) -> Result<Option<ChunkManifest>, SecretStoreError> {
+        let Some(raw) = backend.get_raw(account)? else {
+            return Ok(None);
+        };
+        if raw.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
+            return Err(SecretStoreError::InvalidPayload("chunk manifest too large".to_owned()));
+        }
+        let manifest: ChunkManifest = serde_json::from_slice(raw.as_slice())
+            .map_err(|_| SecretStoreError::InvalidPayload("invalid chunk manifest".to_owned()))?;
+        validate_manifest(&manifest)?;
+        Ok(Some(manifest))
+    }
+
+    fn delete_generation_chunks(
+        backend: &dyn RawSecretBackend,
+        account: &str,
+        manifest: &ChunkManifest,
+    ) {
+        for idx in 0..manifest.n {
+            let key = chunk_key(account, &manifest.g, idx);
+            let _ = backend.delete_raw(&key);
+        }
+    }
+
+    pub(super) fn store_chunked(
+        backend: &dyn RawSecretBackend,
+        account: &str,
+        payload: &[u8],
+    ) -> Result<(), SecretStoreError> {
+        if payload.is_empty() || payload.len() > MAX_STORED_SESSION_BYTES {
+            return Err(SecretStoreError::InvalidPayload("payload size out of range".to_owned()));
+        }
+        let chunks: Vec<&[u8]> = payload.chunks(CHUNK_PAYLOAD_BYTES).collect();
+        if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
+            return Err(SecretStoreError::InvalidPayload(
+                "payload chunk count out of range".to_owned(),
+            ));
+        }
+        let chunk_count = u16::try_from(chunks.len()).map_err(|_| {
+            SecretStoreError::InvalidPayload("payload chunk count overflow".to_owned())
+        })?;
+
+        // Ignore corrupt previous manifest so recovery overwrites cleanly.
+        let previous = load_manifest(backend, account).ok().flatten();
+        let generation = generate_generation_id()?;
+        let manifest = ChunkManifest {
+            v: CHUNK_MANIFEST_VERSION,
+            g: generation.clone(),
+            n: chunk_count,
+            len: payload.len(),
+            sha256: sha256_hex(payload),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| {
+            SecretStoreError::InvalidPayload("manifest serialization failed".to_owned())
+        })?;
+        if manifest_bytes.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
+            return Err(SecretStoreError::InvalidPayload("chunk manifest too large".to_owned()));
+        }
+
+        // Write all new chunks before updating the manifest pointer so any
+        // mid-write error leaves the previous generation intact.
+        let mut written_keys: Vec<String> = Vec::with_capacity(chunks.len());
+        for (idx, slice) in chunks.iter().enumerate() {
+            let idx_u16 = u16::try_from(idx)
+                .map_err(|_| SecretStoreError::InvalidPayload("chunk index overflow".to_owned()))?;
+            let key = chunk_key(account, &generation, idx_u16);
+            if let Err(err) = backend.set_raw(&key, slice) {
+                for written in written_keys {
+                    let _ = backend.delete_raw(&written);
+                }
+                return Err(err);
+            }
+            written_keys.push(key);
+        }
+
+        if let Err(err) = backend.set_raw(account, &manifest_bytes) {
+            for written in written_keys {
+                let _ = backend.delete_raw(&written);
+            }
+            return Err(err);
+        }
+
+        // Best-effort cleanup of superseded generation chunks.
+        if let Some(prev) = previous {
+            delete_generation_chunks(backend, account, &prev);
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_chunked(
+        backend: &dyn RawSecretBackend,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
+        let Some(manifest) = load_manifest(backend, account)? else {
+            return Ok(None);
+        };
+        let mut assembled = Zeroizing::new(Vec::with_capacity(manifest.len));
+        for idx in 0..manifest.n {
+            let key = chunk_key(account, &manifest.g, idx);
+            let Some(part) = backend.get_raw(&key)? else {
+                return Err(SecretStoreError::InvalidPayload(
+                    "missing credential chunk".to_owned(),
+                ));
+            };
+            if part.len() > CHUNK_PAYLOAD_BYTES {
+                return Err(SecretStoreError::InvalidPayload(
+                    "credential chunk too large".to_owned(),
+                ));
+            }
+            if assembled.len().saturating_add(part.len()) > MAX_STORED_SESSION_BYTES {
+                return Err(SecretStoreError::InvalidPayload(
+                    "reassembled payload exceeds maximum size".to_owned(),
+                ));
+            }
+            assembled.extend_from_slice(part.as_slice());
+        }
+        if assembled.len() != manifest.len {
+            return Err(SecretStoreError::InvalidPayload(
+                "chunked payload length mismatch".to_owned(),
+            ));
+        }
+        let actual_digest = sha256_hex(assembled.as_slice());
+        if !constant_time_eq_str(&actual_digest, &manifest.sha256) {
+            return Err(SecretStoreError::InvalidPayload(
+                "chunked payload digest mismatch".to_owned(),
+            ));
+        }
+        Ok(Some(assembled))
+    }
+
+    pub(super) fn clear_chunked(
+        backend: &dyn RawSecretBackend,
+        account: &str,
+    ) -> Result<(), SecretStoreError> {
+        let previous = load_manifest(backend, account).ok().flatten();
+        // Delete manifest pointer first so concurrent readers never observe partial state.
+        backend.delete_raw(account)?;
+        if let Some(prev) = previous {
+            delete_generation_chunks(backend, account, &prev);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "os-keychain")]
 mod os_backend {
     use std::fmt;
@@ -454,6 +701,43 @@ mod os_backend {
         ))
     }
 
+    #[cfg(target_os = "windows")]
+    impl super::chunked::RawSecretBackend for OsKeychainSecretStore {
+        fn set_raw(&self, key: &str, value: &[u8]) -> Result<(), SecretStoreError> {
+            let entry = self.store.build(&self.service, key, None).map_err(|_| {
+                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+            })?;
+            entry.set_secret(value).map_err(|_| {
+                SecretStoreError::StorageFailure("failed to write credential".to_owned())
+            })
+        }
+
+        fn get_raw(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
+            let entry = self.store.build(&self.service, key, None).map_err(|_| {
+                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+            })?;
+            match entry.get_secret() {
+                Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+                Err(KeyringError::NoEntry) => Ok(None),
+                Err(_) => {
+                    Err(SecretStoreError::StorageFailure("failed to read credential".to_owned()))
+                }
+            }
+        }
+
+        fn delete_raw(&self, key: &str) -> Result<(), SecretStoreError> {
+            let entry = self.store.build(&self.service, key, None).map_err(|_| {
+                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+            })?;
+            match entry.delete_credential() {
+                Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+                Err(_) => {
+                    Err(SecretStoreError::StorageFailure("failed to delete credential".to_owned()))
+                }
+            }
+        }
+    }
+
     impl SecretStore for OsKeychainSecretStore {
         fn store_session(
             &self,
@@ -462,40 +746,64 @@ mod os_backend {
         ) -> Result<(), SecretStoreError> {
             validate_account_id(account)?;
             let encoded = session.to_zeroizing_json()?;
-            let entry = self.store.build(&self.service, account, None).map_err(|_| {
-                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
-            })?;
-            entry.set_secret(encoded.as_bytes()).map_err(|_| {
-                SecretStoreError::StorageFailure("failed to write credential".to_owned())
-            })
+            #[cfg(target_os = "windows")]
+            {
+                return super::chunked::store_chunked(self, account, encoded.as_bytes());
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let entry = self.store.build(&self.service, account, None).map_err(|_| {
+                    SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+                })?;
+                entry.set_secret(encoded.as_bytes()).map_err(|_| {
+                    SecretStoreError::StorageFailure("failed to write credential".to_owned())
+                })
+            }
         }
 
         fn load_session(&self, account: &str) -> Result<Option<StoredSession>, SecretStoreError> {
             validate_account_id(account)?;
-            let entry = self.store.build(&self.service, account, None).map_err(|_| {
-                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
-            })?;
-            let raw = match entry.get_secret() {
-                Ok(bytes) => Zeroizing::new(bytes),
-                Err(KeyringError::NoEntry) => return Ok(None),
-                Err(_) => {
-                    return Err(SecretStoreError::StorageFailure(
-                        "failed to read credential".to_owned(),
-                    ));
-                }
-            };
-            StoredSession::from_json_bytes(raw.as_slice()).map(Some)
+            #[cfg(target_os = "windows")]
+            {
+                let Some(raw) = super::chunked::load_chunked(self, account)? else {
+                    return Ok(None);
+                };
+                return StoredSession::from_json_bytes(raw.as_slice()).map(Some);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let entry = self.store.build(&self.service, account, None).map_err(|_| {
+                    SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+                })?;
+                let raw = match entry.get_secret() {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(KeyringError::NoEntry) => return Ok(None),
+                    Err(_) => {
+                        return Err(SecretStoreError::StorageFailure(
+                            "failed to read credential".to_owned(),
+                        ));
+                    }
+                };
+                StoredSession::from_json_bytes(raw.as_slice()).map(Some)
+            }
         }
 
         fn clear_session(&self, account: &str) -> Result<(), SecretStoreError> {
             validate_account_id(account)?;
-            let entry = self.store.build(&self.service, account, None).map_err(|_| {
-                SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
-            })?;
-            match entry.delete_credential() {
-                Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-                Err(_) => {
-                    Err(SecretStoreError::StorageFailure("failed to delete credential".to_owned()))
+            #[cfg(target_os = "windows")]
+            {
+                return super::chunked::clear_chunked(self, account);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let entry = self.store.build(&self.service, account, None).map_err(|_| {
+                    SecretStoreError::StorageFailure("failed to build credential entry".to_owned())
+                })?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+                    Err(_) => Err(SecretStoreError::StorageFailure(
+                        "failed to delete credential".to_owned(),
+                    )),
                 }
             }
         }
@@ -631,5 +939,141 @@ mod tests {
         assert!(session.member_id.is_empty());
         assert_eq!(session.expires_at, 0);
         assert_eq!(session.schema_version, 0);
+    }
+
+    #[derive(Default)]
+    struct CappedRawStore {
+        entries: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
+        fail_after_writes: Mutex<Option<usize>>,
+    }
+
+    impl CappedRawStore {
+        fn keys(&self) -> Vec<String> {
+            self.entries.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    impl super::chunked::RawSecretBackend for CappedRawStore {
+        fn set_raw(&self, key: &str, value: &[u8]) -> Result<(), SecretStoreError> {
+            if value.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
+                return Err(SecretStoreError::StorageFailure(
+                    "entry exceeds Windows Credential Manager 2560-byte limit".to_owned(),
+                ));
+            }
+            if let Some(ref mut remaining) = *self.fail_after_writes.lock().unwrap() {
+                if *remaining == 0 {
+                    return Err(SecretStoreError::StorageFailure(
+                        "injected write failure".to_owned(),
+                    ));
+                }
+                *remaining -= 1;
+            }
+            self.entries.lock().unwrap().insert(key.to_owned(), Zeroizing::new(value.to_vec()));
+            Ok(())
+        }
+
+        fn get_raw(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
+            Ok(self.entries.lock().unwrap().get(key).cloned())
+        }
+
+        fn delete_raw(&self, key: &str) -> Result<(), SecretStoreError> {
+            let _ = self.entries.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn realistic_mldsa65_session() -> StoredSession {
+        use ml_dsa::{MlDsa65, Seed, Signer, SigningKey};
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from([55u8; 32]));
+        let payload_b64 = crate::encode_base64url(br#"{"sub":"member_win","iss":"https://auth.example.org","aud":"https://app.example.org","emailVerified":true,"iat":1800000000,"exp":1800000300}"#);
+        let assertion_input = format!("v2.win-k1.{payload_b64}");
+        let assertion_sig = sk.sign(assertion_input.as_bytes()).encode();
+        let access_token =
+            format!("{assertion_input}.{}", crate::encode_base64url(assertion_sig.as_slice()));
+
+        let hdr_b64 = crate::encode_base64url(br#"{"alg":"ML-DSA-65","typ":"JWT","kid":"win-k1"}"#);
+        let id_input = format!("{hdr_b64}.{payload_b64}");
+        let id_sig = sk.sign(id_input.as_bytes()).encode();
+        let id_token = format!("{id_input}.{}", crate::encode_base64url(id_sig.as_slice()));
+
+        StoredSession {
+            schema_version: STORED_SESSION_SCHEMA_VERSION,
+            member_id: "member_win".to_owned(),
+            access_token,
+            refresh_token: Some("refresh-win-1".to_owned()),
+            id_token: Some(id_token),
+            token_type: "Bearer".to_owned(),
+            expires_at: 1_800_000_300,
+            email: Some("win@example.org".to_owned()),
+            display_name: Some("Windows Tester".to_owned()),
+            email_verified: true,
+            scopes: vec!["openid".to_owned(), "profile".to_owned()],
+            issuer: "https://auth.example.org".to_owned(),
+            audience: "https://app.example.org".to_owned(),
+        }
+    }
+
+    #[test]
+    fn chunked_store_handles_full_mldsa65_session_overwrite_rollback_tamper_and_clear() {
+        let backend = CappedRawStore::default();
+        let session = realistic_mldsa65_session();
+        let encoded = session.to_zeroizing_json().unwrap();
+        assert!(encoded.len() > 9_000, "expected >9 KiB ML-DSA-65 session payload");
+
+        super::chunked::store_chunked(&backend, "default", encoded.as_bytes()).unwrap();
+        let loaded_bytes = super::chunked::load_chunked(&backend, "default").unwrap().unwrap();
+        let loaded = StoredSession::from_json_bytes(loaded_bytes.as_slice()).unwrap();
+        assert_eq!(loaded, session);
+
+        let keys_gen1 = backend.keys();
+        let expected_chunks = encoded.len().div_ceil(CHUNK_PAYLOAD_BYTES);
+        assert_eq!(keys_gen1.len(), expected_chunks + 1);
+        for val in backend.entries.lock().unwrap().values() {
+            assert!(val.len() <= WINDOWS_CREDENTIAL_MAX_BYTES);
+        }
+
+        // Overwrite replaces atomically and cleans up all old-generation chunks.
+        let mut updated = session.clone();
+        updated.refresh_token = Some("refresh-win-2".to_owned());
+        let updated_bytes = updated.to_zeroizing_json().unwrap();
+        super::chunked::store_chunked(&backend, "default", updated_bytes.as_bytes()).unwrap();
+        let keys_gen2 = backend.keys();
+        assert_eq!(keys_gen2.len(), updated_bytes.len().div_ceil(CHUNK_PAYLOAD_BYTES) + 1);
+        for old_key in keys_gen1.iter().filter(|k| k.as_str() != "default") {
+            assert!(!keys_gen2.contains(old_key), "stale chunk '{old_key}' was not deleted");
+        }
+        let reloaded = super::chunked::load_chunked(&backend, "default").unwrap().unwrap();
+        assert_eq!(StoredSession::from_json_bytes(reloaded.as_slice()).unwrap(), updated);
+
+        // Mid-write failure rolls back new chunks and leaves previous session intact.
+        *backend.fail_after_writes.lock().unwrap() = Some(2);
+        let mut failed_update = updated.clone();
+        failed_update.refresh_token = Some("refresh-win-broken".to_owned());
+        let failed_bytes = failed_update.to_zeroizing_json().unwrap();
+        assert!(matches!(
+            super::chunked::store_chunked(&backend, "default", failed_bytes.as_bytes()),
+            Err(SecretStoreError::StorageFailure(_))
+        ));
+        *backend.fail_after_writes.lock().unwrap() = None;
+        assert_eq!(backend.keys(), keys_gen2, "failed write must not leak orphan chunks");
+        let after_fail = super::chunked::load_chunked(&backend, "default").unwrap().unwrap();
+        assert_eq!(StoredSession::from_json_bytes(after_fail.as_slice()).unwrap(), updated);
+
+        // Tampering with a chunk fails SHA-256 verification.
+        let first_chunk = keys_gen2.iter().find(|k| k.contains(".pqchunk.")).unwrap().clone();
+        {
+            let mut map = backend.entries.lock().unwrap();
+            map.get_mut(&first_chunk).unwrap()[0] ^= 0xff;
+        }
+        assert!(matches!(
+            super::chunked::load_chunked(&backend, "default"),
+            Err(SecretStoreError::InvalidPayload(_))
+        ));
+
+        // Clear removes manifest and all chunks and is idempotent.
+        super::chunked::clear_chunked(&backend, "default").unwrap();
+        assert!(backend.keys().is_empty());
+        super::chunked::clear_chunked(&backend, "default").unwrap();
+        assert!(super::chunked::load_chunked(&backend, "default").unwrap().is_none());
     }
 }
