@@ -68,9 +68,9 @@
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.11.2",
-    "typescript": "6.0.3",
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "typescript": "7.0.2",
     "vitest": "5.1.2",
-    "wrangler": "4.173.0"
+    "wrangler": "4.173.1"
   }
 }
