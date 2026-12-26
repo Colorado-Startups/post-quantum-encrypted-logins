@@ -2,39 +2,50 @@
  * Catalog and endpoint configuration for the 15 zero-dependency WebCrypto
  * OAuth 2.0 / OIDC identity providers.
  *
- * Zero runtime dependencies, zero product branding, zero committed secrets.
+ * Static provider metadata, tier groupings, and endpoint URLs are derived from
+ * `@colorado-startups/ai-application-connectors/registry`. `D1AuthEnv`
+ * secret-binding resolution and `APPLE_AUDIENCE` remain strictly in this
+ * package.
  */
+
+import {
+  OAUTH_PROVIDERS as CANONICAL_OAUTH_PROVIDERS,
+  OAUTH_PROVIDER_IDS as CANONICAL_OAUTH_PROVIDER_IDS,
+  groupOAuthProvidersByTier,
+  type OAuthClientAuthMethod,
+  type OAuthProviderEntry,
+  type OAuthProviderTier,
+} from "@colorado-startups/ai-application-connectors/registry";
 
 import type { D1AuthEnv } from "../cloudflare-d1/index.js";
 import { APPLE_AUDIENCE } from "./crypto.js";
 
-export const OAUTH_PROVIDER_IDS = [
-  "huggingface",
-  "apple",
-  "github",
-  "claude",
-  "chatgpt",
-  "google",
-  "microsoft",
-  "x",
-  "civitai",
-  "discord",
-  "gitlab",
-  "kaggle",
-  "linkedin",
-  "slack",
-  "orcid",
-] as const;
+export type { OAuthClientAuthMethod, OAuthProviderTier };
 
-export type OAuthProviderId = (typeof OAUTH_PROVIDER_IDS)[number];
+export type OAuthProviderId =
+  | "huggingface"
+  | "apple"
+  | "github"
+  | "claude"
+  | "chatgpt"
+  | "google"
+  | "microsoft"
+  | "x"
+  | "civitai"
+  | "discord"
+  | "gitlab"
+  | "kaggle"
+  | "linkedin"
+  | "slack"
+  | "orcid";
+
+export const OAUTH_PROVIDER_IDS = CANONICAL_OAUTH_PROVIDER_IDS as readonly OAuthProviderId[];
 
 const OAUTH_PROVIDER_SET: ReadonlySet<string> = new Set(OAUTH_PROVIDER_IDS);
 
 export function isOAuthProviderId(value: string): value is OAuthProviderId {
   return OAUTH_PROVIDER_SET.has(value);
 }
-
-export type OAuthProviderTier = "featured" | "ai-app" | "community";
 
 export interface OAuthProviderMeta {
   id: OAuthProviderId;
@@ -43,128 +54,34 @@ export interface OAuthProviderMeta {
   shortNote: string;
 }
 
-export const OAUTH_PROVIDERS: Readonly<Record<OAuthProviderId, OAuthProviderMeta>> = {
-  huggingface: {
-    id: "huggingface",
-    label: "Hugging Face",
-    tier: "featured",
-    shortNote: "Open models, datasets & Spaces",
-  },
-  apple: {
-    id: "apple",
-    label: "Apple",
-    tier: "featured",
-    shortNote: "Sign in with Apple",
-  },
-  github: {
-    id: "github",
-    label: "GitHub",
-    tier: "featured",
-    shortNote: "Code, open source & Zed",
-  },
-  claude: {
-    id: "claude",
-    label: "Claude",
-    tier: "ai-app",
-    shortNote: "Sign in with Claude (OIDC)",
-  },
-  chatgpt: {
-    id: "chatgpt",
-    label: "ChatGPT",
-    tier: "ai-app",
-    shortNote: "Sign in with ChatGPT (OIDC)",
-  },
-  google: {
-    id: "google",
-    label: "Google",
-    tier: "ai-app",
-    shortNote: "Antigravity & Gemini",
-  },
-  microsoft: {
-    id: "microsoft",
-    label: "Microsoft",
-    tier: "ai-app",
-    shortNote: "Copilot & Entra / Outlook",
-  },
-  x: {
-    id: "x",
-    label: "X",
-    tier: "ai-app",
-    shortNote: "Grok Build / X OAuth 2.0",
-  },
-  civitai: {
-    id: "civitai",
-    label: "CivitAI",
-    tier: "community",
-    shortNote: "Open image & LoRA models",
-  },
-  discord: {
-    id: "discord",
-    label: "Discord",
-    tier: "community",
-    shortNote: "AI builder servers",
-  },
-  gitlab: {
-    id: "gitlab",
-    label: "GitLab",
-    tier: "community",
-    shortNote: "Open-source repositories",
-  },
-  kaggle: {
-    id: "kaggle",
-    label: "Kaggle",
-    tier: "community",
-    shortNote: "Competitions & datasets",
-  },
-  linkedin: {
-    id: "linkedin",
-    label: "LinkedIn",
-    tier: "community",
-    shortNote: "Founder & builder profile",
-  },
-  slack: {
-    id: "slack",
-    label: "Slack",
-    tier: "community",
-    shortNote: "Workspace OpenID Connect",
-  },
-  orcid: {
-    id: "orcid",
-    label: "ORCID",
-    tier: "community",
-    shortNote: "AI & academic research ID",
-  },
-};
+function toOAuthProviderMeta(entry: OAuthProviderEntry): OAuthProviderMeta {
+  return Object.freeze({
+    id: entry.id as OAuthProviderId,
+    label: entry.label,
+    tier: entry.tier,
+    shortNote: entry.shortNote,
+  });
+}
 
-export const FEATURED_PROVIDER_IDS = [
-  "huggingface",
-  "apple",
-  "github",
-] as const satisfies readonly OAuthProviderId[];
+export const OAUTH_PROVIDERS: Readonly<Record<OAuthProviderId, OAuthProviderMeta>> = Object.freeze(
+  Object.fromEntries(
+    CANONICAL_OAUTH_PROVIDERS.map((entry) => [entry.id, toOAuthProviderMeta(entry)]),
+  ) as Record<OAuthProviderId, OAuthProviderMeta>,
+);
 
-export const AI_APP_PROVIDER_IDS = [
-  "claude",
-  "chatgpt",
-  "google",
-  "microsoft",
-  "x",
-] as const satisfies readonly OAuthProviderId[];
+const OAUTH_PROVIDER_GROUPS = groupOAuthProvidersByTier(CANONICAL_OAUTH_PROVIDERS);
 
-export const AI_COMMUNITY_PROVIDER_IDS = [
-  "civitai",
-  "discord",
-  "gitlab",
-  "kaggle",
-  "linkedin",
-  "slack",
-  "orcid",
-] as const satisfies readonly OAuthProviderId[];
+export const FEATURED_PROVIDER_IDS: readonly OAuthProviderId[] = Object.freeze(
+  OAUTH_PROVIDER_GROUPS.featured.map((provider) => provider.id as OAuthProviderId),
+);
 
-export type OAuthClientAuthMethod =
-  | "client_secret_post"
-  | "client_secret_basic"
-  | "apple_client_secret_jwt"
-  | "pkce_public_or_basic";
+export const AI_APP_PROVIDER_IDS: readonly OAuthProviderId[] = Object.freeze(
+  OAUTH_PROVIDER_GROUPS["ai-app"].map((provider) => provider.id as OAuthProviderId),
+);
+
+export const AI_COMMUNITY_PROVIDER_IDS: readonly OAuthProviderId[] = Object.freeze(
+  OAUTH_PROVIDER_GROUPS.community.map((provider) => provider.id as OAuthProviderId),
+);
 
 export interface OAuthProviderConfig {
   id: OAuthProviderId;
@@ -175,153 +92,35 @@ export interface OAuthProviderConfig {
   issuer?: string;
   scope: string;
   pkce: boolean;
+  oidc: boolean;
   responseMode?: "form_post";
   clientAuth: OAuthClientAuthMethod;
   extraAuthorizeParams?: Readonly<Record<string, string>>;
 }
 
-export const PROVIDER_CONFIGS: Readonly<Record<OAuthProviderId, OAuthProviderConfig>> = {
-  huggingface: {
-    id: "huggingface",
-    authorizeUrl: "https://huggingface.co/oauth/authorize",
-    tokenUrl: "https://huggingface.co/oauth/token",
-    userinfoUrl: "https://huggingface.co/oauth/userinfo",
-    scope: "openid profile email",
-    pkce: true,
-    clientAuth: "client_secret_basic",
-  },
-  apple: {
-    id: "apple",
-    authorizeUrl: "https://appleid.apple.com/auth/authorize",
-    tokenUrl: "https://appleid.apple.com/auth/token",
-    jwksUrl: "https://appleid.apple.com/auth/keys",
-    issuer: APPLE_AUDIENCE,
-    scope: "name email",
-    pkce: true,
-    responseMode: "form_post",
-    clientAuth: "apple_client_secret_jwt",
-  },
-  github: {
-    id: "github",
-    authorizeUrl: "https://github.com/login/oauth/authorize",
-    tokenUrl: "https://github.com/login/oauth/access_token",
-    userinfoUrl: "https://api.github.com/user",
-    scope: "read:user user:email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  claude: {
-    id: "claude",
-    authorizeUrl: "https://auth.claude.com/oauth/authorize",
-    tokenUrl: "https://auth.claude.com/v1/oauth/token",
-    userinfoUrl: "https://auth.claude.com/v1/oauth/userinfo",
-    jwksUrl: "https://identity.anthropic.com/users/jwks.json",
-    issuer: "https://identity.anthropic.com/users",
-    scope: "openid profile email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  chatgpt: {
-    id: "chatgpt",
-    authorizeUrl: "https://auth.openai.com/api/accounts/authorize",
-    tokenUrl: "https://auth.openai.com/api/accounts/oauth/token",
-    jwksUrl: "https://auth.openai.com/.well-known/jwks.json",
-    issuer: "https://auth.openai.com",
-    scope: "openid profile email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  google: {
-    id: "google",
-    authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-    tokenUrl: "https://oauth2.googleapis.com/token",
-    userinfoUrl: "https://openidconnect.googleapis.com/v1/userinfo",
-    scope: "openid profile email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  microsoft: {
-    id: "microsoft",
-    authorizeUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-    tokenUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-    userinfoUrl: "https://graph.microsoft.com/v1.0/me",
-    jwksUrl: "https://login.microsoftonline.com/common/discovery/v2.0/keys",
-    scope: "openid profile email User.Read",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  x: {
-    id: "x",
-    authorizeUrl: "https://x.com/i/oauth2/authorize",
-    tokenUrl: "https://api.x.com/2/oauth2/token",
-    userinfoUrl: "https://api.x.com/2/users/me",
-    scope: "users.read tweet.read",
-    pkce: true,
-    clientAuth: "client_secret_basic",
-  },
-  civitai: {
-    id: "civitai",
-    authorizeUrl: "https://auth.civitai.com/api/auth/oauth/authorize",
-    tokenUrl: "https://auth.civitai.com/api/auth/oauth/token",
-    userinfoUrl: "https://auth.civitai.com/api/auth/oauth/userinfo",
-    scope: "UserRead",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  discord: {
-    id: "discord",
-    authorizeUrl: "https://discord.com/oauth2/authorize",
-    tokenUrl: "https://discord.com/api/oauth2/token",
-    userinfoUrl: "https://discord.com/api/users/@me",
-    scope: "identify email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  gitlab: {
-    id: "gitlab",
-    authorizeUrl: "https://gitlab.com/oauth/authorize",
-    tokenUrl: "https://gitlab.com/oauth/token",
-    userinfoUrl: "https://gitlab.com/oauth/userinfo",
-    scope: "openid profile email",
-    pkce: true,
-    clientAuth: "client_secret_post",
-  },
-  kaggle: {
-    id: "kaggle",
-    authorizeUrl: "https://www.kaggle.com/api/v1/oauth2/authorize",
-    tokenUrl: "https://www.kaggle.com/api/v1/oauth2/token",
-    scope: "datasets.get:*",
-    pkce: true,
-    clientAuth: "pkce_public_or_basic",
-  },
-  linkedin: {
-    id: "linkedin",
-    authorizeUrl: "https://www.linkedin.com/oauth/v2/authorization",
-    tokenUrl: "https://www.linkedin.com/oauth/v2/accessToken",
-    userinfoUrl: "https://api.linkedin.com/v2/userinfo",
-    scope: "openid profile email",
-    pkce: false,
-    clientAuth: "client_secret_post",
-  },
-  slack: {
-    id: "slack",
-    authorizeUrl: "https://slack.com/openid/connect/authorize",
-    tokenUrl: "https://slack.com/api/openid.connect.token",
-    userinfoUrl: "https://slack.com/api/openid.connect.userInfo",
-    scope: "openid profile email",
-    pkce: false,
-    clientAuth: "client_secret_post",
-  },
-  orcid: {
-    id: "orcid",
-    authorizeUrl: "https://orcid.org/oauth/authorize",
-    tokenUrl: "https://orcid.org/oauth/token",
-    userinfoUrl: "https://orcid.org/oauth/userinfo",
-    scope: "openid",
-    pkce: false,
-    clientAuth: "client_secret_post",
-  },
-};
+function toOAuthProviderConfig(entry: OAuthProviderEntry): OAuthProviderConfig {
+  const issuer = entry.id === "apple" ? APPLE_AUDIENCE : entry.issuer;
+  return Object.freeze({
+    id: entry.id as OAuthProviderId,
+    authorizeUrl: entry.authorizeUrl,
+    tokenUrl: entry.tokenUrl,
+    ...(entry.userinfoUrl !== null ? { userinfoUrl: entry.userinfoUrl } : {}),
+    ...(entry.jwksUrl !== null ? { jwksUrl: entry.jwksUrl } : {}),
+    ...(issuer !== null ? { issuer } : {}),
+    scope: entry.scope,
+    pkce: entry.pkce,
+    oidc: entry.oidc,
+    ...(entry.responseMode !== null ? { responseMode: entry.responseMode } : {}),
+    clientAuth: entry.clientAuth,
+  });
+}
+
+export const PROVIDER_CONFIGS: Readonly<Record<OAuthProviderId, OAuthProviderConfig>> =
+  Object.freeze(
+    Object.fromEntries(
+      CANONICAL_OAUTH_PROVIDERS.map((entry) => [entry.id, toOAuthProviderConfig(entry)]),
+    ) as Record<OAuthProviderId, OAuthProviderConfig>,
+  );
 
 export interface OAuthProviderCredentials {
   clientId: string;
