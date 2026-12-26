@@ -5,15 +5,37 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cross-platform native authentication core with FIPS 204 ML-DSA-65 verification, PKCE S256, and RFC 8252 loopback callback handling."
+description = "Cross-platform native authentication core with FIPS 204 ML-DSA-65 verification, PKCE S256, RFC 8252 loopback callback handling, SecretStore, and SessionManager."
+
+[features]
+default = []
+os-keychain = [
+    "dep:keyring-core",
+    "dep:apple-native-keyring-store",
+    "dep:windows-native-keyring-store",
+    "dep:zbus-secret-service-keyring-store",
+]
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
+keyring-core = { version = "1.1.1", optional = true }
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = { version = "0.11.3", default-features = false }
 subtle = "2.6.1"
 url = "2.5.9"
-zeroize = { version = "1.9.2", features = ["alloc"] }
+zeroize = { version = "1.9.2", features = ["alloc", "derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"], optional = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["protected"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false, optional = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false, features = ["rt-default", "crypto-rust"], optional = true }

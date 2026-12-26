@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pq-auth-native"]
+members = ["crates/pq-auth-native", "crates/pq-auth-tauri"]
 
 [workspace.package]
 edition = "2024"
