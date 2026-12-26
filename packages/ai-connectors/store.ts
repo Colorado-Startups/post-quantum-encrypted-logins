@@ -178,6 +178,8 @@ interface AiGrantRow {
   last_used_at: string | null;
 }
 
+type SafeAiGrantRow = Omit<AiGrantRow, "access_token_hash" | "refresh_token_hash">;
+
 export interface SafeAiClientGrant {
   id: string;
   ai_client_id: string | null;
@@ -217,7 +219,7 @@ function mapDcrClientRow(row: DcrClientRow): DcrClientRecord {
   };
 }
 
-function mapGrantRowSafe(row: AiGrantRow): SafeAiClientGrant {
+function mapGrantRowSafe(row: SafeAiGrantRow): SafeAiClientGrant {
   return {
     id: row.id,
     ai_client_id: row.ai_client_id,
@@ -780,7 +782,10 @@ export async function createPairingCode(
     }
   }
 
-  const rawTtl = input.ttlSeconds ?? DEFAULT_PAIRING_CODE_TTL_SECONDS;
+  const rawTtl =
+    typeof input.ttlSeconds === "number" && Number.isFinite(input.ttlSeconds)
+      ? input.ttlSeconds
+      : DEFAULT_PAIRING_CODE_TTL_SECONDS;
   const ttlSeconds = Math.min(
     MAX_PAIRING_CODE_TTL_SECONDS,
     Math.max(MIN_PAIRING_CODE_TTL_SECONDS, Math.floor(rawTtl)),
@@ -1011,12 +1016,28 @@ export async function verifyAiConnectorAccessToken(
 export async function listMemberAiGrants(
   db: D1LikeDatabase,
   memberId: string,
-  opts?: { includeRevoked?: boolean | undefined },
+  opts?: {
+    includeRevoked?: boolean | undefined;
+    includeExpired?: boolean | undefined;
+    now?: Date | undefined;
+  },
 ): Promise<SafeAiClientGrant[]> {
-  const query = opts?.includeRevoked
-    ? `SELECT * FROM ai_client_grants WHERE member_id = ? ORDER BY created_at DESC`
-    : `SELECT * FROM ai_client_grants WHERE member_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`;
-  const res = await db.prepare(query).bind(memberId).all<AiGrantRow>();
+  const cols = `id, member_id, client_id, ai_client_id, label, link_method, scopes, resource,
+                access_expires_at, refresh_expires_at, revoked_at, created_at, updated_at, last_used_at`;
+  const conditions: string[] = ["member_id = ?"];
+  const bindings: unknown[] = [memberId];
+  if (!opts?.includeRevoked) {
+    conditions.push("revoked_at IS NULL");
+  }
+  if (!opts?.includeExpired) {
+    const nowIso = (opts?.now ?? new Date()).toISOString();
+    conditions.push(
+      "(access_expires_at > ? OR (refresh_expires_at IS NOT NULL AND refresh_expires_at > ?))",
+    );
+    bindings.push(nowIso, nowIso);
+  }
+  const query = `SELECT ${cols} FROM ai_client_grants WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC`;
+  const res = await db.prepare(query).bind(...bindings).all<SafeAiGrantRow>();
   return (res.results ?? []).map(mapGrantRowSafe);
 }
 

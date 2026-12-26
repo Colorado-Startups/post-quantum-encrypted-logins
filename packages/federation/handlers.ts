@@ -152,12 +152,18 @@ async function readFormOrJson(
   return { ok: true, fields: parsed.data };
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  return value.slice(0, end);
+}
+
 export function createFederationIdpHandlers(options: FederationIdpHandlerOptions) {
   const issuer = options.issuer.trim();
   if (!issuer || /[\s\u0000-\u001f\u007f]/.test(issuer)) {
     throw new Error("Federation issuer must be non-empty and contain no whitespace or control characters");
   }
-  const endpointBase = issuer.replace(/\/+$/, "");
+  const endpointBase = trimTrailingSlashes(issuer);
   if (!endpointBase) {
     throw new Error("Federation issuer must contain a valid base URL");
   }
@@ -195,7 +201,7 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
     clientMap.set(client.clientId, client);
   }
 
-  const prefix = (options.routePrefix ?? "/api/federation").replace(/\/+$/, "");
+  const prefix = trimTrailingSlashes(options.routePrefix ?? "/api/federation");
   const jwksPath = options.jwksPath ?? "/.well-known/jwks.json";
   const jwksCacheMaxAge = options.jwksCacheMaxAgeSeconds ?? 300;
   const assertionTtl = options.assertionTtlSeconds ?? DEFAULT_ASSERTION_TTL_SECONDS;
