@@ -396,6 +396,8 @@ mod chunked {
         n: u16,
         len: usize,
         sha256: String,
+        #[serde(default)]
+        clearing: bool,
     }
 
     fn to_lower_hex(bytes: &[u8]) -> String {
@@ -473,10 +475,19 @@ mod chunked {
         backend: &dyn RawSecretBackend,
         account: &str,
         manifest: &ChunkManifest,
-    ) {
+    ) -> Result<(), SecretStoreError> {
+        let mut first_err: Option<SecretStoreError> = None;
         for idx in 0..manifest.n {
             let key = chunk_key(account, &manifest.g, idx);
-            let _ = backend.delete_raw(&key);
+            if let Err(err) = backend.delete_raw(&key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -507,6 +518,7 @@ mod chunked {
             n: chunk_count,
             len: payload.len(),
             sha256: sha256_hex(payload),
+            clearing: false,
         };
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| {
             SecretStoreError::InvalidPayload("manifest serialization failed".to_owned())
@@ -540,7 +552,7 @@ mod chunked {
 
         // Best-effort cleanup of superseded generation chunks.
         if let Some(prev) = previous {
-            delete_generation_chunks(backend, account, &prev);
+            let _ = delete_generation_chunks(backend, account, &prev);
         }
         Ok(())
     }
@@ -552,6 +564,10 @@ mod chunked {
         let Some(manifest) = load_manifest(backend, account)? else {
             return Ok(None);
         };
+        // A clearing tombstone is durable for logout retry but never loadable.
+        if manifest.clearing {
+            return Ok(None);
+        }
         let mut assembled = Zeroizing::new(Vec::with_capacity(manifest.len));
         for idx in 0..manifest.n {
             let key = chunk_key(account, &manifest.g, idx);
@@ -590,13 +606,20 @@ mod chunked {
         backend: &dyn RawSecretBackend,
         account: &str,
     ) -> Result<(), SecretStoreError> {
-        let previous = load_manifest(backend, account).ok().flatten();
-        // Delete manifest pointer first so concurrent readers never observe partial state.
-        backend.delete_raw(account)?;
-        if let Some(prev) = previous {
-            delete_generation_chunks(backend, account, &prev);
+        let Some(mut manifest) = load_manifest(backend, account)? else {
+            return backend.delete_raw(account);
+        };
+        // Persist a non-loadable clearing tombstone before removing chunks so
+        // any failed chunk deletion fails logout and can be retried cleanly.
+        if !manifest.clearing {
+            manifest.clearing = true;
+            let tombstone = serde_json::to_vec(&manifest).map_err(|_| {
+                SecretStoreError::InvalidPayload("manifest serialization failed".to_owned())
+            })?;
+            backend.set_raw(account, &tombstone)?;
         }
-        Ok(())
+        delete_generation_chunks(backend, account, &manifest)?;
+        backend.delete_raw(account)
     }
 }
 
@@ -945,6 +968,7 @@ mod tests {
     struct CappedRawStore {
         entries: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
         fail_after_writes: Mutex<Option<usize>>,
+        fail_delete_key: Mutex<Option<String>>,
     }
 
     impl CappedRawStore {
@@ -977,6 +1001,11 @@ mod tests {
         }
 
         fn delete_raw(&self, key: &str) -> Result<(), SecretStoreError> {
+            if let Some(ref target) = *self.fail_delete_key.lock().unwrap()
+                && target == key
+            {
+                return Err(SecretStoreError::StorageFailure("injected delete failure".to_owned()));
+            }
             let _ = self.entries.lock().unwrap().remove(key);
             Ok(())
         }
@@ -1070,7 +1099,18 @@ mod tests {
             Err(SecretStoreError::InvalidPayload(_))
         ));
 
-        // Clear removes manifest and all chunks and is idempotent.
+        // Failed chunk deletion keeps a non-loadable tombstone and propagates the
+        // error; retrying clear removes all remaining entries.
+        let chunk_to_fail = keys_gen2.iter().find(|k| k.contains(".pqchunk.")).unwrap().clone();
+        *backend.fail_delete_key.lock().unwrap() = Some(chunk_to_fail.clone());
+        assert!(matches!(
+            super::chunked::clear_chunked(&backend, "default"),
+            Err(SecretStoreError::StorageFailure(_))
+        ));
+        assert!(super::chunked::load_chunked(&backend, "default").unwrap().is_none());
+        assert!(backend.entries.lock().unwrap().contains_key(&chunk_to_fail));
+
+        *backend.fail_delete_key.lock().unwrap() = None;
         super::chunked::clear_chunked(&backend, "default").unwrap();
         assert!(backend.keys().is_empty());
         super::chunked::clear_chunked(&backend, "default").unwrap();

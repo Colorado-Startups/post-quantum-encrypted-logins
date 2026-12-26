@@ -477,9 +477,10 @@ where
     /// returned `ML-DSA-65` assertion (and OIDC ID token), persists the
     /// session inside [`SecretStore`], and returns only a non-secret [`SessionSummary`].
     pub fn start_login(&self) -> Result<SessionSummary, SessionError> {
-        // Capture generation before releasing control to browser/loopback so a
-        // concurrent logout cannot be overwritten by a stale in-flight login.
-        let start_gen = self.session_generation.load(Ordering::SeqCst);
+        // Advance generation on each login attempt (and on logout) so only the
+        // newest attempt may exchange a code or commit a session, while never
+        // blocking concurrent session_status, logout, or proxy calls.
+        let start_gen = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let auth = AuthorizationSession::generate()?;
         let server = LoopbackServer::bind(self.config.loopback.clone())?;
@@ -500,6 +501,12 @@ where
 
         self.browser.open_authorize_url(&authorize_url)?;
         let callback = server.wait_for_callback(auth.state())?;
+
+        // Check cancellation BEFORE calling exchange_code so a late callback
+        // never triggers server-side token issuance.
+        if self.session_generation.load(Ordering::SeqCst) != start_gen {
+            return Err(SessionError::LoginCancelled);
+        }
 
         let response = self.transport.exchange_code(&TokenExchangeRequest {
             token_endpoint: &self.config.token_endpoint,
@@ -1419,12 +1426,14 @@ mod tests {
             sk: SigningKey<MlDsa65>,
             clock: ManualClock,
             nonce: Arc<Mutex<Option<String>>>,
+            exchange_count: Arc<Mutex<usize>>,
         }
         impl AuthHttpTransport for DeferredTransport {
             fn exchange_code(
                 &self,
                 _request: &TokenExchangeRequest<'_>,
             ) -> Result<TokenEndpointResponse, SessionError> {
+                *self.exchange_count.lock().unwrap() += 1;
                 let now = self.clock.now_seconds()?;
                 let n = self.nonce.lock().unwrap().clone();
                 Ok(TokenEndpointResponse {
@@ -1465,6 +1474,7 @@ mod tests {
         let clock = ManualClock::new(START_TIME);
         let (tx, rx) = std::sync::mpsc::channel();
         let started = Arc::new(Mutex::new(None));
+        let exchange_count = Arc::new(Mutex::new(0usize));
         let browser =
             DeferredBrowser { started: started.clone(), tx: Arc::new(Mutex::new(Some(tx))) };
         let mgr = Arc::new(
@@ -1472,7 +1482,12 @@ mod tests {
                 base_config(),
                 keyring,
                 InMemorySecretStore::new(),
-                DeferredTransport { sk, clock: clock.clone(), nonce: Arc::new(Mutex::new(None)) },
+                DeferredTransport {
+                    sk,
+                    clock: clock.clone(),
+                    nonce: Arc::new(Mutex::new(None)),
+                    exchange_count: exchange_count.clone(),
+                },
                 browser,
                 clock,
             )
@@ -1500,7 +1515,141 @@ mod tests {
         let _ = stream.read_to_string(&mut buf);
 
         assert_eq!(login_handle.join().unwrap(), Err(SessionError::LoginCancelled));
+        assert_eq!(*exchange_count.lock().unwrap(), 0, "cancelled login must not exchange code");
         assert!(!mgr.store().contains(DEFAULT_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn overlapping_logins_do_not_let_older_attempt_overwrite_newer_account() {
+        #[derive(Clone)]
+        struct QueuedBrowser {
+            tx: std::sync::mpsc::Sender<(u16, String, String, String)>,
+        }
+        impl BrowserLauncher for QueuedBrowser {
+            fn open_authorize_url(&self, url: &str) -> Result<(), SessionError> {
+                let parsed = Url::parse(url).unwrap();
+                let mut redirect_uri = None;
+                let mut state = None;
+                let mut nonce = None;
+                for (k, v) in parsed.query_pairs() {
+                    match k.as_ref() {
+                        "redirect_uri" => redirect_uri = Some(v.into_owned()),
+                        "state" => state = Some(v.into_owned()),
+                        "nonce" => nonce = Some(v.into_owned()),
+                        _ => {}
+                    }
+                }
+                let redirect = Url::parse(&redirect_uri.unwrap()).unwrap();
+                self.tx
+                    .send((
+                        redirect.port().unwrap(),
+                        redirect.path().to_owned(),
+                        state.unwrap(),
+                        nonce.unwrap(),
+                    ))
+                    .unwrap();
+                Ok(())
+            }
+        }
+        struct AccountByCodeTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+            nonces_by_code: Arc<Mutex<std::collections::HashMap<String, String>>>,
+            exchanged_codes: Arc<Mutex<Vec<String>>>,
+        }
+        impl AuthHttpTransport for AccountByCodeTransport {
+            fn exchange_code(
+                &self,
+                request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                self.exchanged_codes.lock().unwrap().push(request.code.to_owned());
+                let sub = if request.code == "code-alice" { "alice" } else { "bob" };
+                let nonce = self.nonces_by_code.lock().unwrap().get(request.code).cloned();
+                let now = self.clock.now_seconds()?;
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(&self.sk, sub, now, now + 300)),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new(format!("refresh-{sub}"))),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        sub,
+                        nonce.as_deref(),
+                        now,
+                        now + 300,
+                    ))),
+                    scope: Some("openid".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                _request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                Err(SessionError::TransportFailed("unused".to_owned()))
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let nonces_by_code = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let exchanged_codes = Arc::new(Mutex::new(Vec::new()));
+        let mgr = Arc::new(
+            SessionManager::with_clock(
+                base_config(),
+                keyring,
+                InMemorySecretStore::new(),
+                AccountByCodeTransport {
+                    sk,
+                    clock: clock.clone(),
+                    nonces_by_code: nonces_by_code.clone(),
+                    exchanged_codes: exchanged_codes.clone(),
+                },
+                QueuedBrowser { tx },
+                clock,
+            )
+            .unwrap(),
+        );
+
+        let send_cb = |port: u16, path: &str, state: &str, code: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req =
+                format!("GET {path}?code={code}&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+        };
+
+        // Start Alice's login first and leave it waiting.
+        let mgr_alice = Arc::clone(&mgr);
+        let alice_handle = std::thread::spawn(move || mgr_alice.start_login());
+        let (alice_port, alice_path, alice_state, alice_nonce) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        nonces_by_code.lock().unwrap().insert("code-alice".to_owned(), alice_nonce);
+
+        // Start Bob's login second and complete it FIRST.
+        let mgr_bob = Arc::clone(&mgr);
+        let bob_handle = std::thread::spawn(move || mgr_bob.start_login());
+        let (bob_port, bob_path, bob_state, bob_nonce) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        nonces_by_code.lock().unwrap().insert("code-bob".to_owned(), bob_nonce);
+
+        send_cb(bob_port, &bob_path, &bob_state, "code-bob");
+        let bob_summary = bob_handle.join().unwrap().unwrap();
+        assert_eq!(bob_summary.member_id.as_deref(), Some("bob"));
+
+        // Now complete Alice's older tab: must be cancelled without exchanging code.
+        send_cb(alice_port, &alice_path, &alice_state, "code-alice");
+        assert_eq!(alice_handle.join().unwrap(), Err(SessionError::LoginCancelled));
+        assert_eq!(*exchanged_codes.lock().unwrap(), vec!["code-bob".to_owned()]);
+        assert_eq!(mgr.session_status().unwrap().member_id.as_deref(), Some("bob"));
     }
 
     #[test]
