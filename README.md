@@ -26,8 +26,8 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
 | PQ-6 | `packages/federation/` | Done ([#11](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/11)) | Cross-origin `ML-DSA-65` verified-member assertions (`v2` + `v1` dual-verify, `kid` rotation) & optional minimal OIDC federation |
 | PQ-7 | `crates/pq-auth-native/` | Done ([#44](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/44)) | Pure-Rust auth core: `ML-DSA-65` `v2` & OIDC verifier, PKCE `S256` (`Zeroizing<String>`), RFC 8252 `127.0.0.1` loopback server, and cross-language TS/Rust test vectors |
-| PQ-8 | D1 & DO SQLite adapters | Next (`P0`) | Cloudflare Durable Object SQLite storage adapter with full D1 parity |
-| PQ-9 | `crates/pq-auth-native/` | Planned (`P1`) | OS Keychain / Credential Manager secret store and zero-WebView Tauri 2 auth bridge |
+| PQ-8 | `packages/cloudflare-do/` | Done ([#45](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/45)) | Cloudflare Durable Object SQLite (`SqlStorage`) adapter with full D1 parity, ordered migrations, and strict `founders_waitlist` isolation |
+| PQ-9 | `crates/pq-auth-native/` | Next (`P1`) | OS Keychain / Credential Manager secret store and zero-WebView Tauri 2 auth bridge |
 | PQ-10 | `crates/pq-auth-native/` | Planned (`P2`) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
 | PQ-11 | `packages/totp/` | Planned (`P1`) | TOTP MFA, recovery codes, and step-up auth HTTP handlers |
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Planned (`P1`) | Unified Worker auth router, account lifecycle (delete/export), and scheduled cleanup |
