@@ -62,6 +62,8 @@ import type { TestAuthDurableObject } from "./fixture-worker.js";
 
 const ORIGIN = "https://auth.example.org";
 const TEST_PEPPER = "do-worker-parity-pepper-only";
+const TEST_PASSWORD = "do-test-pass-initial";
+const TEST_ROTATED_PASSWORD = "do-test-pass-rotated";
 
 describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
   it("runs ordered migrations idempotently, enforces foreign keys, isolates founders_waitlist, and keeps tenants separate", async () => {
@@ -108,6 +110,10 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
 
         // Strict isolation guard rejects SQL references to founders_waitlist
         expect(() => instance.db.prepare("SELECT * FROM founders_waitlist")).toThrow(/isolated/i);
+        expect(() => instance.db.prepare("SELECT * FROM 'founders_waitlist'")).toThrow(/isolated/i);
+        expect(() => instance.db.prepare("CREATE TABLE 'founders_waitlist' (id TEXT)")).toThrow(
+          /isolated/i,
+        );
         expect(() =>
           applyAuthMigrations(state.storage, {
             migrations: [{ id: "bad", statements: ["CREATE TABLE founders_waitlist (id TEXT)"] }],
@@ -174,6 +180,32 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
           .run();
         expect(delRes.meta.changes).toBe(2);
 
+        // Multi-statement SQL ending in DML reports exact meta.changes
+        const multiStmtRes = await instance.db
+          .prepare(
+            "SELECT 1; INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+          )
+          .bind("tok-multi", "m-a", now, "2027-01-25T12:00:00Z", now)
+          .run();
+        expect(multiStmtRes.meta.changes).toBe(1);
+        await instance.db
+          .prepare("DELETE FROM member_sessions WHERE token_hash = ?")
+          .bind("tok-multi")
+          .run();
+
+        // Multi-statement SQL ending in SELECT reports meta.changes === 0
+        const multiSelectRes = await instance.db
+          .prepare(
+            "INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at) VALUES ('tok-multi-sel', 'm-a', '2026-12-25T12:00:00Z', '2027-01-25T12:00:00Z', '2026-12-25T12:00:00Z'); SELECT ? AS ok",
+          )
+          .bind(1)
+          .run();
+        expect(multiSelectRes.meta.changes).toBe(0);
+        await instance.db
+          .prepare("DELETE FROM member_sessions WHERE token_hash = ?")
+          .bind("tok-multi-sel")
+          .run();
+
         // RETURNING on first() / all() / run() / batch()
         const retBatch = await instance.db.batch<{ id: string }>([
           instance.db
@@ -225,7 +257,7 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
         db,
         {
           email: "founder@example.org",
-          password: "strong-do-passphrase-1",
+          password: TEST_PASSWORD,
           displayName: "Founder DO",
           newsletterOptIn: true,
           consentTerms: true,
@@ -258,13 +290,13 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
       const login1 = await authenticateWithPassword(
         db,
         "founder@example.org",
-        "strong-do-passphrase-1",
+        TEST_PASSWORD,
         TEST_PEPPER,
       );
       const login2 = await authenticateWithPassword(
         db,
         "founder@example.org",
-        "strong-do-passphrase-1",
+        TEST_PASSWORD,
         TEST_PEPPER,
       );
       expect(login1.ok && login2.ok).toBe(true);
@@ -284,7 +316,7 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
       const resetRes = await confirmPasswordReset(
         db,
         resetReq.token,
-        "rotated-do-passphrase-2",
+        TEST_ROTATED_PASSWORD,
         TEST_PEPPER,
       );
       expect(resetRes).toEqual({

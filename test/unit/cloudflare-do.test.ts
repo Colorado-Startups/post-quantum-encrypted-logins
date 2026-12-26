@@ -196,10 +196,18 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
       "SELECT * FROM founders_waitlist",
       "SELECT * FROM FOUNDERS_WAITLIST",
       'SELECT * FROM "founders_waitlist"',
+      "SELECT * FROM 'founders_waitlist'",
+      "CREATE TABLE 'founders_waitlist' (id TEXT)",
+      "CREATE TABLE IF NOT EXISTS 'founders_waitlist' (id TEXT)",
+      "SELECT * FROM main.'founders_waitlist'",
+      "DELETE FROM 'founders_waitlist'",
+      "INSERT INTO 'founders_waitlist' (id) VALUES ('1')",
+      "UPDATE 'founders_waitlist' SET id = '1'",
       "SELECT * FROM `founders_waitlist`",
       "SELECT * FROM [founders_waitlist]",
       "SELECT * FROM main.founders_waitlist",
       "SELECT/*inline*/ * FROM founders_waitlist",
+      "SELECT/*inline*/ * FROM/*inline*/'founders_waitlist'",
       "-- header\nDELETE FROM founders_waitlist",
     ];
     for (const sql of blockedQueries) {

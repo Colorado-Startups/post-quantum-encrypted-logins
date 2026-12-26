@@ -61,3 +61,17 @@ regexes = [
   '^QSzB0f2XuQOXHyYREQMvH-X33AT981J6eFn-Zah7810$',
   '^vec-nonce-2026-12-25$',
 ]
+
+[[allowlists]]
+description = "Allow synthetic password fixture string in PQ-8 DO worker parity test commit"
+condition = "AND"
+commits = [
+  "525fe6a1183fdc0eeab87a7eacd2414599d1ae79",
+]
+paths = [
+  '^test/worker/cloudflare-do\.worker\.test\.ts$',
+]
+regexTarget = "secret"
+regexes = [
+  '^strong-do-passphrase-1$',
+]

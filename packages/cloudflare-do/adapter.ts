@@ -45,24 +45,34 @@ interface PreparedStatementState {
 
 const ISOLATED_TABLE_PATTERNS: readonly {
   readonly table: string;
-  readonly pattern: RegExp;
-}[] = ISOLATED_TENANT_TABLES.map((table) => ({
-  table,
-  pattern: new RegExp(`\\b${table.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i"),
-}));
+  readonly barePattern: RegExp;
+  readonly singleQuotedPattern: RegExp;
+}[] = ISOLATED_TENANT_TABLES.map((table) => {
+  const escaped = table.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return {
+    table,
+    barePattern: new RegExp(`\\b${escaped}\\b`, "i"),
+    singleQuotedPattern: new RegExp(
+      `(?:\\b(?:FROM|JOIN|INTO|UPDATE|TABLE|EXISTS|ALTER|DROP|ON|REFERENCES|TRIGGER)\\s+|\\.)'${escaped}'(?![A-Za-z0-9_])`,
+      "i",
+    ),
+  };
+});
 
+const SQL_COMMENT_PATTERN = /--[^\r\n]*|\/\*[\s\S]*?\*\//g;
 const SQL_LITERAL_AND_COMMENT_PATTERN = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\//g;
-const LEADING_SQL_NOISE_PATTERN = /^(?:\s+|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
 const DML_KEYWORD_PATTERN = /^(?:INSERT|UPDATE|DELETE|REPLACE|WITH)\b/i;
 
 /**
  * Throws if `sql` references any table listed in `ISOLATED_TENANT_TABLES`
- * (including `founders_waitlist`) outside of string literals and comments.
+ * (including `founders_waitlist`), including SQLite single-quoted table
+ * identifiers after DDL/DML keywords or schema qualification.
  */
 export function assertSqlIsolatesTenantTables(sql: string): void {
+  const commentStripped = sql.replace(SQL_COMMENT_PATTERN, " ");
   const scrubbed = sql.replace(SQL_LITERAL_AND_COMMENT_PATTERN, " ");
-  for (const { table, pattern } of ISOLATED_TABLE_PATTERNS) {
-    if (pattern.test(scrubbed)) {
+  for (const { table, barePattern, singleQuotedPattern } of ISOLATED_TABLE_PATTERNS) {
+    if (barePattern.test(scrubbed) || singleQuotedPattern.test(commentStripped)) {
       throw new Error(`Access denied: SQL references isolated tenant table "${table}"`);
     }
   }
@@ -83,8 +93,13 @@ function normalizeBindings(values: readonly unknown[]): readonly unknown[] {
 }
 
 function isDmlStatement(query: string): boolean {
-  const withoutLeadingNoise = query.replace(LEADING_SQL_NOISE_PATTERN, "");
-  return DML_KEYWORD_PATTERN.test(withoutLeadingNoise);
+  const statements = query
+    .replace(SQL_LITERAL_AND_COMMENT_PATTERN, " ")
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  const lastStatement = statements[statements.length - 1];
+  return lastStatement !== undefined && DML_KEYWORD_PATTERN.test(lastStatement);
 }
 
 function executeStatement<T>(
