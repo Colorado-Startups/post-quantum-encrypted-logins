@@ -61,6 +61,7 @@ impl From<SessionError> for IpcError {
             SessionError::NotAuthenticated => "not_authenticated",
             SessionError::RefreshUnavailable => "refresh_unavailable",
             SessionError::SubjectChanged => "subject_changed",
+            SessionError::LoginCancelled => "login_cancelled",
             SessionError::ClockUnavailable => "clock_unavailable",
             SessionError::PoisonedLock => "lock_poisoned",
         };

@@ -7,6 +7,7 @@
 //! in-process Rust consumers such as the allowlisted Tauri proxy.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,6 +99,8 @@ pub enum SessionError {
     RefreshUnavailable,
     /// Refreshed assertion or ID token subject did not match the active member.
     SubjectChanged,
+    /// An in-flight login was invalidated by a concurrent logout.
+    LoginCancelled,
     /// Clock could not produce a valid Unix timestamp.
     ClockUnavailable,
     /// Internal synchronization lock was poisoned.
@@ -118,6 +121,7 @@ impl fmt::Display for SessionError {
             Self::NotAuthenticated => write!(f, "no active authenticated session"),
             Self::RefreshUnavailable => write!(f, "no refresh token available"),
             Self::SubjectChanged => write!(f, "token subject does not match active session"),
+            Self::LoginCancelled => write!(f, "login was cancelled by logout"),
             Self::ClockUnavailable => write!(f, "system clock unavailable"),
             Self::PoisonedLock => write!(f, "session manager lock poisoned"),
         }
@@ -410,6 +414,7 @@ pub struct SessionManager<S, T, B, C = SystemClock> {
     clock: C,
     keyring: RwLock<MlDsa65Keyring>,
     op_lock: Mutex<()>,
+    session_generation: AtomicU64,
 }
 
 impl<S, T, B, C> fmt::Debug for SessionManager<S, T, B, C> {
@@ -448,6 +453,7 @@ where
             clock,
             keyring: RwLock::new(keyring),
             op_lock: Mutex::new(()),
+            session_generation: AtomicU64::new(0),
         })
     }
 
@@ -465,10 +471,12 @@ where
     }
 
     /// Runs the full RFC 8252 loopback PKCE `S256` login flow, verifies the
-    /// returned `ML-DSA-65` assertion (and optional OIDC ID token), persists the
+    /// returned `ML-DSA-65` assertion (and OIDC ID token), persists the
     /// session inside [`SecretStore`], and returns only a non-secret [`SessionSummary`].
     pub fn start_login(&self) -> Result<SessionSummary, SessionError> {
-        let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
+        // Capture generation before releasing control to browser/loopback so a
+        // concurrent logout cannot be overwritten by a stale in-flight login.
+        let start_gen = self.session_generation.load(Ordering::SeqCst);
 
         let auth = AuthorizationSession::generate()?;
         let server = LoopbackServer::bind(self.config.loopback.clone())?;
@@ -498,6 +506,10 @@ where
             code_verifier: auth.code_verifier(),
         })?;
 
+        let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
+        if self.session_generation.load(Ordering::SeqCst) != start_gen {
+            return Err(SessionError::LoginCancelled);
+        }
         let now = self.clock.now_seconds()?;
         let stored = self.verify_and_build_session(&response, None, Some(auth.nonce()), now)?;
         self.store.store_session(&self.config.account_id, &stored)?;
@@ -536,6 +548,7 @@ where
     /// and **unconditionally** clears local secret storage.
     pub fn logout(&self) -> Result<(), SessionError> {
         let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         let existing = self.store.load_session(&self.config.account_id).ok().flatten();
 
         let revoke_err = match (self.config.revocation_endpoint.as_deref(), existing.as_ref()) {
@@ -584,8 +597,9 @@ where
         if needs_refresh && existing.refresh_token.is_some() {
             match self.perform_refresh(&existing, now) {
                 Ok(refreshed) => return Ok(Some(refreshed)),
-                Err(err) => {
-                    // Fall back to existing token only if it is still cryptographically valid.
+                Err(SessionError::TransportFailed(msg)) => {
+                    // Fall back to existing token only on transient transport failure
+                    // and only while it remains cryptographically valid.
                     if self
                         .verify_assertion_token(
                             &existing.access_token,
@@ -596,6 +610,13 @@ where
                     {
                         return Ok(Some(existing));
                     }
+                    if propagate_verify_error {
+                        return Err(SessionError::TransportFailed(msg));
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    // Fail closed on SubjectChanged, VerificationFailed, etc.
                     if propagate_verify_error {
                         return Err(err);
                     }
@@ -680,6 +701,11 @@ where
 
         let mut id_display_name: Option<String> = None;
         let mut id_email: Option<String> = None;
+        if expected_nonce.is_some() && response.id_token.is_none() {
+            return Err(SessionError::InvalidTokenResponse(
+                "missing id_token for nonce verification".to_owned(),
+            ));
+        }
         if let Some(ref id_token) = response.id_token {
             let keyring = self.keyring.read().map_err(|_| SessionError::PoisonedLock)?;
             let mut id_opts =
@@ -1193,6 +1219,278 @@ mod tests {
         .unwrap();
         assert!(mgr.start_login().unwrap().authenticated);
         assert!(matches!(mgr.logout(), Err(SessionError::TransportFailed(_))));
+        assert!(!mgr.store().contains(DEFAULT_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn rejects_missing_id_token_during_login() {
+        struct NoIdTokenTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+        }
+        impl AuthHttpTransport for NoIdTokenTransport {
+            fn exchange_code(
+                &self,
+                _request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(
+                        &self.sk,
+                        "member_42",
+                        now,
+                        now + 300,
+                    )),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-v1".to_owned())),
+                    id_token: None,
+                    scope: Some("openid".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                _request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                Err(SessionError::TransportFailed("unused".to_owned()))
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let browser = LoopbackBrowser::default();
+        let mgr = SessionManager::with_clock(
+            base_config(),
+            keyring,
+            InMemorySecretStore::new(),
+            NoIdTokenTransport { sk, clock: clock.clone() },
+            browser,
+            clock,
+        )
+        .unwrap();
+        assert!(matches!(mgr.start_login(), Err(SessionError::InvalidTokenResponse(_))));
+        assert!(!mgr.store().contains(DEFAULT_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn silent_refresh_fails_closed_on_security_error_and_falls_back_on_transport_error() {
+        struct SwitchableRefreshTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+            browser: LoopbackBrowser,
+            mode: Arc<Mutex<u8>>,
+        }
+        impl AuthHttpTransport for SwitchableRefreshTransport {
+            fn exchange_code(
+                &self,
+                _request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                let nonce = self.browser.captured_nonce.lock().unwrap().clone();
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(
+                        &self.sk,
+                        "member_42",
+                        now,
+                        now + 300,
+                    )),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-v1".to_owned())),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        "member_42",
+                        nonce.as_deref(),
+                        now,
+                        now + 300,
+                    ))),
+                    scope: Some("openid".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                _request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                match *self.mode.lock().unwrap() {
+                    0 => Err(SessionError::TransportFailed("offline".to_owned())),
+                    _ => Ok(TokenEndpointResponse {
+                        access_token: Zeroizing::new(sign_assertion(
+                            &self.sk,
+                            "attacker_99",
+                            now,
+                            now + 300,
+                        )),
+                        token_type: "Bearer".to_owned(),
+                        expires_in: Some(300),
+                        refresh_token: Some(Zeroizing::new("refresh-v2".to_owned())),
+                        id_token: None,
+                        scope: Some("openid".to_owned()),
+                    }),
+                }
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let browser = LoopbackBrowser::default();
+        let mode = Arc::new(Mutex::new(0u8));
+        let mgr = SessionManager::with_clock(
+            base_config(),
+            keyring,
+            InMemorySecretStore::new(),
+            SwitchableRefreshTransport {
+                sk,
+                clock: clock.clone(),
+                browser: browser.clone(),
+                mode: mode.clone(),
+            },
+            browser,
+            clock.clone(),
+        )
+        .unwrap();
+        assert!(mgr.start_login().unwrap().authenticated);
+
+        // Within leeway (still valid): TransportFailed falls back to existing session.
+        clock.set(START_TIME + 250);
+        *mode.lock().unwrap() = 0;
+        assert!(mgr.session_status().unwrap().authenticated);
+        assert!(mgr.verified_access_token().is_ok());
+
+        // Within leeway (still valid): SubjectChanged MUST fail closed.
+        *mode.lock().unwrap() = 1;
+        assert!(!mgr.session_status().unwrap().authenticated);
+        assert_eq!(mgr.verified_access_token().unwrap_err(), SessionError::SubjectChanged);
+    }
+
+    #[test]
+    fn logout_does_not_deadlock_during_login_and_cancels_stale_persist() {
+        #[derive(Clone)]
+        struct DeferredBrowser {
+            started: Arc<Mutex<Option<(u16, String, String)>>>,
+            tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        }
+        impl BrowserLauncher for DeferredBrowser {
+            fn open_authorize_url(&self, url: &str) -> Result<(), SessionError> {
+                let parsed = Url::parse(url).unwrap();
+                let mut redirect_uri = None;
+                let mut state = None;
+                let mut nonce = None;
+                for (k, v) in parsed.query_pairs() {
+                    match k.as_ref() {
+                        "redirect_uri" => redirect_uri = Some(v.into_owned()),
+                        "state" => state = Some(v.into_owned()),
+                        "nonce" => nonce = Some(v.into_owned()),
+                        _ => {}
+                    }
+                }
+                let redirect = Url::parse(&redirect_uri.unwrap()).unwrap();
+                *self.started.lock().unwrap() =
+                    Some((redirect.port().unwrap(), redirect.path().to_owned(), state.unwrap()));
+                let _ = nonce;
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+        }
+        struct DeferredTransport {
+            sk: SigningKey<MlDsa65>,
+            clock: ManualClock,
+            nonce: Arc<Mutex<Option<String>>>,
+        }
+        impl AuthHttpTransport for DeferredTransport {
+            fn exchange_code(
+                &self,
+                _request: &TokenExchangeRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                let now = self.clock.now_seconds()?;
+                let n = self.nonce.lock().unwrap().clone();
+                Ok(TokenEndpointResponse {
+                    access_token: Zeroizing::new(sign_assertion(
+                        &self.sk,
+                        "member_42",
+                        now,
+                        now + 300,
+                    )),
+                    token_type: "Bearer".to_owned(),
+                    expires_in: Some(300),
+                    refresh_token: Some(Zeroizing::new("refresh-v1".to_owned())),
+                    id_token: Some(Zeroizing::new(sign_id_token(
+                        &self.sk,
+                        "member_42",
+                        n.as_deref(),
+                        now,
+                        now + 300,
+                    ))),
+                    scope: Some("openid".to_owned()),
+                })
+            }
+            fn refresh_token(
+                &self,
+                _request: &TokenRefreshRequest<'_>,
+            ) -> Result<TokenEndpointResponse, SessionError> {
+                Err(SessionError::TransportFailed("unused".to_owned()))
+            }
+            fn revoke_session(
+                &self,
+                _request: &TokenRevokeRequest<'_>,
+            ) -> Result<(), SessionError> {
+                Ok(())
+            }
+        }
+
+        let (sk, keyring) = test_keypair();
+        let clock = ManualClock::new(START_TIME);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Arc::new(Mutex::new(None));
+        let browser =
+            DeferredBrowser { started: started.clone(), tx: Arc::new(Mutex::new(Some(tx))) };
+        let mgr = Arc::new(
+            SessionManager::with_clock(
+                base_config(),
+                keyring,
+                InMemorySecretStore::new(),
+                DeferredTransport { sk, clock: clock.clone(), nonce: Arc::new(Mutex::new(None)) },
+                browser,
+                clock,
+            )
+            .unwrap(),
+        );
+
+        let mgr_login = Arc::clone(&mgr);
+        let login_handle = std::thread::spawn(move || mgr_login.start_login());
+
+        // Wait until start_login is blocked inside wait_for_callback.
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Both session_status and logout must complete immediately without deadlocking.
+        assert!(!mgr.session_status().unwrap().authenticated);
+        mgr.logout().unwrap();
+
+        let (port, path, state) = started.lock().unwrap().clone().unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "GET {path}?code=auth-code-late&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut buf = String::new();
+        let _ = stream.read_to_string(&mut buf);
+
+        assert_eq!(login_handle.join().unwrap(), Err(SessionError::LoginCancelled));
         assert!(!mgr.store().contains(DEFAULT_ACCOUNT_ID));
     }
 }

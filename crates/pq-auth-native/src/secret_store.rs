@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Current schema version persisted inside secret store payloads.
@@ -27,8 +26,6 @@ pub const MAX_STORED_SESSION_BYTES: usize = 64 * 1024;
 
 /// Maximum length of a secret store `service` or `account` identifier.
 pub const MAX_STORE_KEY_LENGTH: usize = 128;
-
-const DANGEROUS_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
 
 /// Errors returned by [`SecretStore`] operations.
 ///
@@ -86,29 +83,6 @@ pub fn validate_service_name(service: &str) -> Result<(), SecretStoreError> {
 
 fn has_ascii_control(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x1f || b == 0x7f)
-}
-
-fn has_dangerous_keys(root: &Value) -> bool {
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        match current {
-            Value::Array(items) => {
-                for item in items {
-                    stack.push(item);
-                }
-            }
-            Value::Object(map) => {
-                for (key, val) in map {
-                    if DANGEROUS_KEYS.contains(&key.as_str()) {
-                        return true;
-                    }
-                    stack.push(val);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Sensitive session payload persisted inside a [`SecretStore`].
@@ -273,30 +247,22 @@ impl StoredSession {
         let text = std::str::from_utf8(bytes).map_err(|_| {
             SecretStoreError::InvalidPayload("payload is not valid UTF-8".to_owned())
         })?;
-        let raw_value: Value = serde_json::from_str(text).map_err(|_| {
-            SecretStoreError::InvalidPayload("payload is not valid JSON".to_owned())
-        })?;
-        if has_dangerous_keys(&raw_value) {
-            return Err(SecretStoreError::InvalidPayload(
-                "payload contains disallowed key".to_owned(),
-            ));
-        }
-        let wire: StoredSessionWire = serde_json::from_value(raw_value)
+        let mut wire: StoredSessionWire = serde_json::from_str(text)
             .map_err(|_| SecretStoreError::InvalidPayload("payload schema mismatch".to_owned()))?;
         let session = Self {
             schema_version: wire.schema_version,
-            member_id: wire.member_id.clone(),
-            access_token: wire.access_token.clone(),
-            refresh_token: wire.refresh_token.clone(),
-            id_token: wire.id_token.clone(),
-            token_type: wire.token_type.clone(),
+            member_id: std::mem::take(&mut wire.member_id),
+            access_token: std::mem::take(&mut wire.access_token),
+            refresh_token: wire.refresh_token.take(),
+            id_token: wire.id_token.take(),
+            token_type: std::mem::take(&mut wire.token_type),
             expires_at: wire.expires_at,
-            email: wire.email.clone(),
-            display_name: wire.display_name.clone(),
+            email: wire.email.take(),
+            display_name: wire.display_name.take(),
             email_verified: wire.email_verified,
-            scopes: wire.scopes.clone(),
-            issuer: wire.issuer.clone(),
-            audience: wire.audience.clone(),
+            scopes: std::mem::take(&mut wire.scopes),
+            issuer: std::mem::take(&mut wire.issuer),
+            audience: std::mem::take(&mut wire.audience),
         };
         session.validate()?;
         Ok(session)
