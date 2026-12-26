@@ -1,3 +1,7 @@
+import {
+  OAUTH_PROVIDERS as CANONICAL_OAUTH_PROVIDERS,
+  OAUTH_PROVIDER_IDS as CANONICAL_OAUTH_PROVIDER_IDS,
+} from "@colorado-startups/ai-application-connectors/registry";
 import { describe, expect, it } from "vitest";
 
 import { base64UrlToBytes, bytesToBase64Url } from "../../packages/core/pq-crypto.js";
@@ -9,6 +13,7 @@ import {
   createPkce,
   exchangeCodeAndFetchProfile,
   FEATURED_PROVIDER_IDS,
+  isOAuthProviderId,
   MAX_STATE_TOKEN_BYTES,
   MICROSOFT_MSA_TENANT_ID,
   OAUTH_PROVIDER_IDS,
@@ -95,9 +100,41 @@ describe("oauth catalog & security primitives", () => {
     }
     expect(PROVIDER_CONFIGS.apple.responseMode).toBe("form_post");
     expect(PROVIDER_CONFIGS.apple.clientAuth).toBe("apple_client_secret_jwt");
+    expect(PROVIDER_CONFIGS.apple.issuer).toBe(APPLE_AUDIENCE);
     expect(PROVIDER_CONFIGS.linkedin.pkce).toBe(false);
     expect(PROVIDER_CONFIGS.slack.pkce).toBe(false);
     expect(PROVIDER_CONFIGS.orcid.pkce).toBe(false);
+    expect(isOAuthProviderId(" GITHUB ")).toBe(false);
+    expect(isOAuthProviderId("GITHUB")).toBe(false);
+
+    // Exact parity with canonical @colorado-startups/ai-application-connectors/registry
+    expect(OAUTH_PROVIDER_IDS).toEqual(CANONICAL_OAUTH_PROVIDER_IDS);
+    for (const entry of CANONICAL_OAUTH_PROVIDERS) {
+      const id = entry.id as (typeof OAUTH_PROVIDER_IDS)[number];
+      expect(OAUTH_PROVIDERS[id]).toEqual({
+        id: entry.id,
+        label: entry.label,
+        tier: entry.tier,
+        shortNote: entry.shortNote,
+      });
+      const cfg = PROVIDER_CONFIGS[id];
+      expect(cfg.authorizeUrl).toBe(entry.authorizeUrl);
+      expect(cfg.tokenUrl).toBe(entry.tokenUrl);
+      expect(cfg.userinfoUrl).toBe(entry.userinfoUrl ?? undefined);
+      expect(cfg.jwksUrl).toBe(entry.jwksUrl ?? undefined);
+      expect(cfg.issuer).toBe(
+        entry.id === "apple" ? APPLE_AUDIENCE : (entry.issuer ?? undefined),
+      );
+      expect(cfg.scope).toBe(entry.scope);
+      expect(cfg.pkce).toBe(entry.pkce);
+      expect(cfg.oidc).toBe(entry.oidc);
+      expect(cfg.responseMode).toBe(entry.responseMode ?? undefined);
+      expect(cfg.clientAuth).toBe(entry.clientAuth);
+      expect(Object.hasOwn(cfg, "userinfoUrl")).toBe(entry.userinfoUrl !== null);
+      expect(Object.hasOwn(cfg, "jwksUrl")).toBe(entry.jwksUrl !== null);
+      expect(Object.hasOwn(cfg, "issuer")).toBe(entry.issuer !== null || entry.id === "apple");
+      expect(Object.hasOwn(cfg, "responseMode")).toBe(entry.responseMode !== null);
+    }
   });
 
   it("generates and verifies RFC 7636 PKCE S256 challenges", async () => {

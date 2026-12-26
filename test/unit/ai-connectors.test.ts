@@ -1,3 +1,7 @@
+import {
+  AI_CLIENTS as CANONICAL_AI_CLIENTS,
+  AI_CLIENT_IDS as CANONICAL_AI_CLIENT_IDS,
+} from "@colorado-startups/ai-application-connectors/registry";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -11,6 +15,7 @@ import {
   generatePairingCode,
   hasRequiredScopes,
   hashPairingCode,
+  isAiClientId,
   isValidOAuth21RedirectUri,
   matchesRegisteredRedirectUri,
   normalizePairingCode,
@@ -47,6 +52,46 @@ describe("ai-connectors registry and metadata", () => {
     expect(resolveAiClientId("gemini-cli")).toBe("antigravity");
     expect(resolveAiClientId("codex")).toBe("openai");
     expect(resolveAiClientId("unknown-ai-app")).toBeNull();
+    expect(resolveAiClientId("a".repeat(65))).toBeNull();
+    expect(isAiClientId(" CLAUDE ")).toBe(false);
+
+    // Exact parity with canonical @colorado-startups/ai-application-connectors/registry
+    expect(AI_CLIENT_IDS).toEqual(CANONICAL_AI_CLIENT_IDS);
+    expect(DEFAULT_AI_CONNECTOR_SCOPES).toEqual([
+      "mcp:read",
+      "mcp:tools",
+      "mcp:write",
+      "profile:read",
+    ]);
+    for (const entry of CANONICAL_AI_CLIENTS) {
+      const projected = AI_CLIENTS[entry.id as (typeof AI_CLIENT_IDS)[number]];
+      expect(projected).toEqual({
+        id: entry.id,
+        aliases: entry.aliases,
+        name: entry.name,
+        tier: entry.tier,
+        oss: entry.oss,
+        localOpenWeight: entry.localOpenWeight,
+        authModes: entry.authModes,
+        recommendedOAuthProvider: entry.recommendedOAuthProvider,
+        fallbackOAuthProviders: entry.fallbackOAuthProviders,
+        defaultScopes: entry.defaultScopes,
+        docUrl: entry.docUrl,
+      });
+      expect(Object.keys(projected).sort()).toEqual([
+        "aliases",
+        "authModes",
+        "defaultScopes",
+        "docUrl",
+        "fallbackOAuthProviders",
+        "id",
+        "localOpenWeight",
+        "name",
+        "oss",
+        "recommendedOAuthProvider",
+        "tier",
+      ]);
+    }
 
     for (const isolated of ISOLATED_TENANT_TABLES) {
       expect(AI_CONNECTOR_D1_TABLES).not.toContain(isolated);
