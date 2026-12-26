@@ -219,7 +219,7 @@ export const AI_CLIENTS: Readonly<Record<AiClientId, AiClientMeta>> = {
   },
   antigravity: {
     id: "antigravity",
-    aliases: ["gemini", "agy"],
+    aliases: ["gemini", "gemini-cli", "agy"],
     name: "Antigravity / Gemini",
     tier: "everyday",
     oss: false,

@@ -120,9 +120,15 @@ function extractBearerToken(request: Request): { present: boolean; token: string
   return { present: true, token: token.length > 0 ? token : null };
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  return value.slice(0, end);
+}
+
 export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
-  const issuer = options.issuer.replace(/\/+$/, "");
-  const prefix = (options.routePrefix ?? "/api/ai-oauth").replace(/\/+$/, "");
+  const issuer = trimTrailingSlashes(options.issuer);
+  const prefix = trimTrailingSlashes(options.routePrefix ?? "/api/ai-oauth");
   const resourceMetadataPath =
     options.resourceMetadataPath ?? "/.well-known/oauth-protected-resource";
   const resourceMetadataUrl = `${issuer}${resourceMetadataPath.startsWith("/") ? "" : "/"}${resourceMetadataPath}`;
@@ -528,13 +534,14 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
   }
 
   async function handleListGrants(request: Request, env: D1AuthEnv): Promise<Response> {
+    const now = getNow();
     const member = await readSessionMember(env.DB, request, {
-      now: getNow(),
+      now,
       cookieName: sessionCookieName,
     });
     if (!member) return jsonResponse({ error: "unauthorized" }, 401);
 
-    const grants = await listMemberAiGrants(env.DB, member.id);
+    const grants = await listMemberAiGrants(env.DB, member.id, { now });
     return jsonResponse({ grants }, 200, NO_STORE_HEADERS);
   }
 

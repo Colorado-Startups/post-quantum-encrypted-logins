@@ -44,6 +44,7 @@ describe("ai-connectors registry and metadata", () => {
 
     expect(resolveAiClientId("claude-code")).toBe("claude");
     expect(resolveAiClientId("gemini")).toBe("antigravity");
+    expect(resolveAiClientId("gemini-cli")).toBe("antigravity");
     expect(resolveAiClientId("codex")).toBe("openai");
     expect(resolveAiClientId("unknown-ai-app")).toBeNull();
 

@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   createAiConnectorHandlers,
+  createPairingCode,
+  DEFAULT_PAIRING_CODE_TTL_SECONDS,
+  listMemberAiGrants,
   registerDcrClient,
 } from "../../packages/ai-connectors/index.js";
 import {
@@ -630,5 +633,92 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
       "SELECT name FROM sqlite_master WHERE type='table' AND name='founders_waitlist'",
     ).first();
     expect(tableCheck).toBeNull();
+  });
+
+  it("handles non-finite pairing ttlSeconds and filters expired grants by default", async () => {
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    await createSignedInMember("grants@example.org", d1Env);
+    const member = await env.DB.prepare("SELECT id FROM community_members WHERE email = ?")
+      .bind("grants@example.org")
+      .first<{ id: string }>();
+    const memberId = member!.id;
+    const now = new Date("2026-12-26T12:00:00Z");
+    const expectedExpiry = new Date(
+      now.getTime() + DEFAULT_PAIRING_CODE_TTL_SECONDS * 1000,
+    ).toISOString();
+
+    const nanTtl = await createPairingCode(env.DB, {
+      memberId,
+      aiClientId: "gemini-cli",
+      ttlSeconds: Number.NaN,
+      pepper: TEST_PEPPER,
+      now,
+    });
+    expect(nanTtl.ok).toBe(true);
+    if (nanTtl.ok) {
+      expect(nanTtl.aiClientId).toBe("antigravity");
+      expect(nanTtl.expiresAt).toBe(expectedExpiry);
+    }
+
+    const infTtl = await createPairingCode(env.DB, {
+      memberId,
+      aiClientId: "hermes",
+      ttlSeconds: Number.POSITIVE_INFINITY,
+      pepper: TEST_PEPPER,
+      now,
+    });
+    expect(infTtl.ok).toBe(true);
+    if (infTtl.ok) {
+      expect(infTtl.expiresAt).toBe(expectedExpiry);
+    }
+
+    const pastIso = new Date(now.getTime() - 60_000).toISOString();
+    const futureIso = new Date(now.getTime() + 3_600_000).toISOString();
+    const nowIso = now.toISOString();
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO ai_client_grants
+           (id, member_id, ai_client_id, link_method, scopes, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, revoked_at, created_at, updated_at)
+         VALUES
+           ('g-expired-both', ?, 'hermes', 'pairing_code', '["mcp:read"]', 'at-1', 'rt-1', ?, ?, NULL, ?, ?),
+           ('g-expired-null-rt', ?, 'goose', 'pairing_code', '["mcp:read"]', 'at-2', NULL, ?, NULL, NULL, ?, ?),
+           ('g-refresh-live', ?, 'claude', 'pairing_code', '["mcp:read"]', 'at-3', 'rt-3', ?, ?, NULL, ?, ?),
+           ('g-access-live', ?, 'antigravity', 'pairing_code', '["mcp:read"]', 'at-4', NULL, ?, NULL, NULL, ?, ?)`,
+      ).bind(
+        memberId,
+        pastIso,
+        pastIso,
+        nowIso,
+        nowIso,
+        memberId,
+        pastIso,
+        nowIso,
+        nowIso,
+        memberId,
+        pastIso,
+        futureIso,
+        nowIso,
+        nowIso,
+        memberId,
+        futureIso,
+        nowIso,
+        nowIso,
+      ),
+    ]);
+
+    const active = await listMemberAiGrants(env.DB, memberId, { now });
+    expect(active.map((g) => g.id).sort()).toEqual(["g-access-live", "g-refresh-live"]);
+
+    const withExpired = await listMemberAiGrants(env.DB, memberId, {
+      includeExpired: true,
+      now,
+    });
+    expect(withExpired.map((g) => g.id).sort()).toEqual([
+      "g-access-live",
+      "g-expired-both",
+      "g-expired-null-rt",
+      "g-refresh-live",
+    ]);
   });
 });
