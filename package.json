@@ -17,6 +17,10 @@
       "types": "./dist/packages/cloudflare-d1/index.d.ts",
       "default": "./dist/packages/cloudflare-d1/index.js"
     },
+    "./cloudflare-do": {
+      "types": "./dist/packages/cloudflare-do/index.d.ts",
+      "default": "./dist/packages/cloudflare-do/index.js"
+    },
     "./webauthn": {
       "types": "./dist/packages/webauthn/index.d.ts",
       "default": "./dist/packages/webauthn/index.js"

@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  AUTH_MIGRATIONS,
+  ALL_AUTH_SCHEMA_STATEMENTS,
+} from "../../packages/cloudflare-do/index.js";
+import {
   COMPATIBLE_D1_AUTH_TABLES,
   HOST_ONLY_COOKIES,
   ISOLATED_TENANT_TABLES,
@@ -79,5 +83,50 @@ describe("architecture contracts", () => {
     for (const isolated of ISOLATED_TENANT_TABLES) {
       expect(combined).not.toContain(isolated);
     }
+  });
+
+  it("exports ./cloudflare-do and keeps AUTH_MIGRATIONS synced with migrations/0001..0004", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+      exports: Record<string, { types: string; default: string }>;
+    };
+    expect(pkg.exports["./cloudflare-do"]).toEqual({
+      types: "./dist/packages/cloudflare-do/index.d.ts",
+      default: "./dist/packages/cloudflare-do/index.js",
+    });
+
+    const normalize = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const parseMigrationFile = (filename: string): string[] => {
+      const rawSql = readFileSync(
+        new URL(`../../migrations/${filename}`, import.meta.url),
+        "utf8",
+      );
+      return rawSql
+        .split("\n")
+        .filter((line) => !line.trimStart().startsWith("--"))
+        .join("\n")
+        .split(";")
+        .map(normalize)
+        .filter((stmt) => stmt.length > 0);
+    };
+
+    expect(AUTH_MIGRATIONS.map((m) => m.id)).toEqual([
+      "0001_core_auth",
+      "0002_webauthn_totp",
+      "0003_ai_connectors",
+      "0004_federation",
+    ]);
+
+    for (const migration of AUTH_MIGRATIONS) {
+      const expected = parseMigrationFile(`${migration.id}.sql`);
+      expect(migration.statements.map(normalize)).toEqual(expected);
+      const combined = migration.statements.join("\n");
+      for (const isolated of ISOLATED_TENANT_TABLES) {
+        expect(combined).not.toContain(isolated);
+      }
+    }
+
+    expect(ALL_AUTH_SCHEMA_STATEMENTS).toHaveLength(
+      AUTH_MIGRATIONS.reduce((sum, m) => sum + m.statements.length, 0),
+    );
   });
 });
