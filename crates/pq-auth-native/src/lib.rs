@@ -3,9 +3,12 @@
 //! Provides wire-compatible FIPS 204 `ML-DSA-65` (`v2`) assertion and OIDC ID
 //! token verification matching `packages/core` and `packages/federation`,
 //! RFC 7636 PKCE `S256` / `state` / `nonce` helpers backed by `Zeroizing<String>`,
-//! and an RFC 8252 ephemeral `127.0.0.1` loopback callback server.
+//! an RFC 8252 ephemeral `127.0.0.1` loopback callback server, a `SecretStore`
+//! trait with `ZeroizeOnDrop` payloads (in-memory mock + feature-gated OS
+//! Keychain / Credential Manager / Secret Service backends), and a
+//! `SessionManager` lifecycle coordinator.
 //!
-//! OS Keychain / Credential Manager storage and Tauri 2 IPC bridges live in PQ-9.
+//! The zero-WebView Tauri 2 IPC bridge lives in `crates/pq-auth-tauri/`.
 //! iOS `ASWebAuthenticationSession` and native OS Passkey dialogs live in PQ-10.
 
 #![forbid(unsafe_code)]
@@ -16,6 +19,8 @@ use subtle::ConstantTimeEq;
 
 pub mod loopback;
 pub mod pkce;
+pub mod secret_store;
+pub mod session;
 pub mod verifier;
 
 pub use loopback::{LoopbackCallback, LoopbackConfig, LoopbackError, LoopbackServer};
@@ -24,6 +29,18 @@ pub use pkce::{
     PKCE_VERIFIER_BYTES, PkceError, PkcePair, STATE_BYTES, build_authorize_url,
     derive_s256_challenge, generate_nonce, generate_pkce, generate_state, is_valid_redirect_uri,
     verify_nonce, verify_pkce_s256, verify_state,
+};
+#[cfg(feature = "os-keychain")]
+pub use secret_store::OsKeychainSecretStore;
+pub use secret_store::{
+    InMemorySecretStore, MAX_STORE_KEY_LENGTH, MAX_STORED_SESSION_BYTES,
+    STORED_SESSION_SCHEMA_VERSION, SecretStore, SecretStoreError, StoredSession,
+    validate_account_id, validate_service_name,
+};
+pub use session::{
+    AuthHttpTransport, BrowserLauncher, Clock, DEFAULT_ACCOUNT_ID, DEFAULT_REFRESH_LEEWAY_SECONDS,
+    SessionConfig, SessionError, SessionManager, SessionSummary, SystemClock,
+    TokenEndpointResponse, TokenExchangeRequest, TokenRefreshRequest, TokenRevokeRequest,
 };
 pub use verifier::{
     DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_LIFETIME_SECONDS, DEFAULT_MAX_TOKEN_BYTES,

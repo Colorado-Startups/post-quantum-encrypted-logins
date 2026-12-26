@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-pq-auth-session-status"
+description = "Enables the pq_auth_session_status command without any pre-configured scope."
+commands.allow = ["pq_auth_session_status"]
+
+[[permission]]
+identifier = "deny-pq-auth-session-status"
+description = "Denies the pq_auth_session_status command without any pre-configured scope."
+commands.deny = ["pq_auth_session_status"]

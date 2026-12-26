@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-pq-auth-start-login"
+description = "Enables the pq_auth_start_login command without any pre-configured scope."
+commands.allow = ["pq_auth_start_login"]
+
+[[permission]]
+identifier = "deny-pq-auth-start-login"
+description = "Denies the pq_auth_start_login command without any pre-configured scope."
+commands.deny = ["pq_auth_start_login"]
