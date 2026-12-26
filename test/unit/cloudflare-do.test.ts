@@ -197,12 +197,21 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
       "SELECT * FROM FOUNDERS_WAITLIST",
       'SELECT * FROM "founders_waitlist"',
       "SELECT * FROM 'founders_waitlist'",
+      "SELECT * FROM ('founders_waitlist')",
+      "SELECT * FROM community_members, 'founders_waitlist'",
+      "SELECT * FROM (SELECT * FROM community_members, 'founders_waitlist')",
+      "PRAGMA table_info('founders_waitlist')",
       "CREATE TABLE 'founders_waitlist' (id TEXT)",
       "CREATE TABLE IF NOT EXISTS 'founders_waitlist' (id TEXT)",
       "SELECT * FROM main.'founders_waitlist'",
       "DELETE FROM 'founders_waitlist'",
       "INSERT INTO 'founders_waitlist' (id) VALUES ('1')",
       "UPDATE 'founders_waitlist' SET id = '1'",
+      "UPDATE OR IGNORE 'founders_waitlist' SET id = '1'",
+      "UPDATE OR REPLACE 'founders_waitlist' SET id = '1'",
+      "ANALYZE 'founders_waitlist'",
+      "REINDEX 'founders_waitlist'",
+      "ALTER TABLE community_members RENAME TO 'founders_waitlist'",
       "SELECT * FROM `founders_waitlist`",
       "SELECT * FROM [founders_waitlist]",
       "SELECT * FROM main.founders_waitlist",
@@ -220,11 +229,11 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
       ).toThrow(/isolated/i);
     }
 
-    // String literal mentioning founders_waitlist is allowed
+    // Non-table string literal mentioning founders_waitlist is allowed
     const literalRow = await authDb
-      .prepare("SELECT 'founders_waitlist' AS tag")
+      .prepare("SELECT 'founders_waitlist@example.org' AS tag")
       .first<{ tag: string }>();
-    expect(literalRow?.tag).toBe("founders_waitlist");
+    expect(literalRow?.tag).toBe("founders_waitlist@example.org");
 
     // Bound email containing founders_waitlist is allowed
     const inserted = await authDb

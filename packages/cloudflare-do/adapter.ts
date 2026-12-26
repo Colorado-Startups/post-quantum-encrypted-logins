@@ -43,36 +43,44 @@ interface PreparedStatementState {
   readonly bindings: readonly unknown[];
 }
 
+const ISOLATED_TABLE_SET: ReadonlySet<string> = new Set(
+  ISOLATED_TENANT_TABLES.map((table) => table.toLowerCase()),
+);
+
 const ISOLATED_TABLE_PATTERNS: readonly {
   readonly table: string;
-  readonly barePattern: RegExp;
-  readonly singleQuotedPattern: RegExp;
-}[] = ISOLATED_TENANT_TABLES.map((table) => {
-  const escaped = table.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return {
-    table,
-    barePattern: new RegExp(`\\b${escaped}\\b`, "i"),
-    singleQuotedPattern: new RegExp(
-      `(?:\\b(?:FROM|JOIN|INTO|UPDATE|TABLE|EXISTS|ALTER|DROP|ON|REFERENCES|TRIGGER)\\s+|\\.)'${escaped}'(?![A-Za-z0-9_])`,
-      "i",
-    ),
-  };
-});
+  readonly pattern: RegExp;
+}[] = ISOLATED_TENANT_TABLES.map((table) => ({
+  table,
+  pattern: new RegExp(`\\b${table.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i"),
+}));
 
-const SQL_COMMENT_PATTERN = /--[^\r\n]*|\/\*[\s\S]*?\*\//g;
-const SQL_LITERAL_AND_COMMENT_PATTERN = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\//g;
+const SQL_LITERAL_AND_COMMENT_PATTERN = /'((?:''|[^'])*)'|--[^\r\n]*|\/\*[\s\S]*?\*\//g;
 const DML_KEYWORD_PATTERN = /^(?:INSERT|UPDATE|DELETE|REPLACE|WITH)\b/i;
 
 /**
  * Throws if `sql` references any table listed in `ISOLATED_TENANT_TABLES`
- * (including `founders_waitlist`), including SQLite single-quoted table
- * identifiers after DDL/DML keywords or schema qualification.
+ * (including `founders_waitlist`), including bare, double-quoted, backticked,
+ * bracketed, and SQLite single-quoted table identifiers. Non-table string
+ * literals and `?` bound values are permitted.
  */
 export function assertSqlIsolatesTenantTables(sql: string): void {
-  const commentStripped = sql.replace(SQL_COMMENT_PATTERN, " ");
-  const scrubbed = sql.replace(SQL_LITERAL_AND_COMMENT_PATTERN, " ");
-  for (const { table, barePattern, singleQuotedPattern } of ISOLATED_TABLE_PATTERNS) {
-    if (barePattern.test(scrubbed) || singleQuotedPattern.test(commentStripped)) {
+  const scrubbed = sql.replace(
+    SQL_LITERAL_AND_COMMENT_PATTERN,
+    (_match, literalBody: string | undefined) => {
+      if (literalBody !== undefined) {
+        const unescaped = literalBody.replace(/''/g, "'").toLowerCase();
+        if (ISOLATED_TABLE_SET.has(unescaped)) {
+          throw new Error(
+            `Access denied: SQL references isolated tenant table "${unescaped}"`,
+          );
+        }
+      }
+      return " ";
+    },
+  );
+  for (const { table, pattern } of ISOLATED_TABLE_PATTERNS) {
+    if (pattern.test(scrubbed)) {
       throw new Error(`Access denied: SQL references isolated tenant table "${table}"`);
     }
   }
