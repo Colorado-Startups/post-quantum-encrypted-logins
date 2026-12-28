@@ -28,5 +28,6 @@ flowchart LR
 | Build ESM + `.d.ts` | `npm run build` |
 | Node unit tests | `npm run test:unit` |
 | Cloudflare `workerd` tests | `npm run test:worker` |
+| Tarball subpath + TS smoke test | `npm run check:pack` |
 | Rust fmt, clippy, tests | `npm run check:rust` |
 | Secret scanner self-test | `GITLEAKS=<binary> bash tools/secret_scan.sh --self-test` |

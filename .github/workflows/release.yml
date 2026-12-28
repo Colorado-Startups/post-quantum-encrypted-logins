@@ -1,0 +1,187 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Verify release tag matches package.json and Cargo.toml versions
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME" >&2
+            exit 1
+          fi
+          PKG_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [[ "$TAG_NAME" != "$EXPECTED_TAG" ]]; then
+            echo "Tag $TAG_NAME does not match package.json version $EXPECTED_TAG" >&2
+            exit 1
+          fi
+          CRATE_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' crates/pq-auth-native/Cargo.toml)"
+          if [[ "$CRATE_VERSION" != "$PKG_VERSION" ]]; then
+            echo "crates/pq-auth-native/Cargo.toml version $CRATE_VERSION does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install gitleaks (pinned release, SHA-256 checked)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
+
+      - name: Run secret-scan self-test and history scan
+        env:
+          GITLEAKS: ${{ runner.temp }}/gitleaks
+        run: |
+          set -euo pipefail
+          bash tools/secret_scan.sh --self-test
+          bash tools/secret_scan.sh . "" "$GITHUB_SHA"
+
+      - name: Run TypeScript, Worker, pack smoke test, and audit checks
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm run build
+          npm run test:unit
+          npm run test:worker
+          npm run check:pack
+          npm audit --omit=dev --audit-level=high
+
+      - name: Run Rust checks and pq-auth-native dry-run publish
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          npm run check:rust
+          # pq-auth-tauri publishes after pq-auth-native is live on crates.io.
+          cargo publish --dry-run --locked -p pq-auth-native
+
+  publish-npm:
+    name: publish-npm
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Verify release tag matches package.json version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [[ "$TAG_NAME" != "$EXPECTED_TAG" ]]; then
+            echo "Tag $TAG_NAME does not match package.json version $EXPECTED_TAG" >&2
+            exit 1
+          fi
+
+      - name: Build and verify packed artifact
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run build
+          npm run check:pack
+
+      - name: Publish to npm with OIDC provenance
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # One-time bootstrap: npmjs.org requires the package to exist (e.g. a manual 0.0.0-stage
+          # publish) before Trusted Publishing (Colorado-Startups / post-quantum-encrypted-logins /
+          # release.yml) can be configured. Omit setup-node registry-url so .npmrc has no empty
+          # _authToken placeholder that blocks OIDC.
+          if [[ "$TAG_NAME" == *-* ]]; then
+            npm publish --provenance --access public --tag next --registry https://registry.npmjs.org
+          else
+            npm publish --provenance --access public --registry https://registry.npmjs.org
+          fi
+
+  github-release:
+    name: github-release
+    needs: publish-npm
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG_NAME already exists"
+            exit 0
+          fi
+          VERSION="${TAG_NAME#v}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          awk -v ver="$VERSION" '
+            index($0, "## [" ver "]") == 1 { flag = 1; next }
+            flag && index($0, "## [") == 1 { exit }
+            flag { print }
+          ' CHANGELOG.md > "$NOTES_FILE"
+          ARGS=("$TAG_NAME" --title "$TAG_NAME")
+          if [[ "$VERSION" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          if [[ -s "$NOTES_FILE" ]]; then
+            ARGS+=(--notes-file "$NOTES_FILE")
+          else
+            ARGS+=(--generate-notes)
+          fi
+          gh release create "${ARGS[@]}"

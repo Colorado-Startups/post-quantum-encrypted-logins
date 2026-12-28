@@ -1,0 +1,52 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pq-auth-worker-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pq-auth-example-db",
+      // Replace with your real D1 database ID from `wrangler d1 create pq-auth-example-db`.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./node_modules/@colorado-startups/post-quantum-encrypted-logins/migrations"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "AUTH_RATE_LIMIT",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  // Non-secret runtime settings only.
+  // Provision secrets exclusively via `wrangler secret put` (never commit them):
+  //   wrangler secret put PASSWORD_PEPPER
+  //   wrangler secret put PQ_SIGNING_SEED_V2
+  //   wrangler secret put PQ_KEM_PRIVATE_SEED_V1
+  "vars": {
+    "AUTH_ISSUER": "https://auth.example.org",
+    "AUTH_AUDIENCES": "https://app.example.org",
+    "PQ_SIGNING_KID": "dsa-v2-primary",
+    "PQ_KEM_KID": "kem-v1-primary",
+    "PQ_TLS_MODE": "observe"
+  }
+}

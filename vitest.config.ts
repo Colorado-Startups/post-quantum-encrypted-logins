@@ -7,6 +7,18 @@ export default defineConfig(async () => {
   const migrations = await readD1Migrations(path.join(import.meta.dirname, "migrations"));
 
   return {
+    resolve: {
+      alias: [
+        {
+          find: /^@colorado-startups\/post-quantum-encrypted-logins\/(.+)$/,
+          replacement: path.resolve(import.meta.dirname, "packages/$1/index.ts"),
+        },
+        {
+          find: "@colorado-startups/post-quantum-encrypted-logins",
+          replacement: path.resolve(import.meta.dirname, "packages/core/index.ts"),
+        },
+      ],
+    },
     test: {
       projects: [
         {
