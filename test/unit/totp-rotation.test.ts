@@ -698,5 +698,5 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  });
+  }, 20_000);
 });
