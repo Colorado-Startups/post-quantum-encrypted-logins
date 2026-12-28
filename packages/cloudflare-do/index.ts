@@ -9,6 +9,22 @@ export {
 } from "./adapter.js";
 
 export {
+  DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+  MAX_AUTH_SWEEP_INTERVAL_MS,
+  MIN_AUTH_SWEEP_INTERVAL_MS,
+  SWEEPABLE_AUTH_TABLES,
+  createDurableObjectAuthSweeper,
+  ensureAuthSweepAlarm,
+  handleAuthSweepAlarm,
+  type AuthSweepAlarmOptions,
+  type AuthSweepAlarmResult,
+  type DurableObjectAlarmStorageLike,
+  type DurableObjectAuthSweeper,
+  type EnsureAuthSweepAlarmOptions,
+  type EnsureAuthSweepAlarmResult,
+} from "./alarm-sweep.js";
+
+export {
   AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS,
   AI_CONNECTOR_SCHEMA_STATEMENTS,
   AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS,

@@ -1,4 +1,4 @@
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
@@ -25,9 +25,10 @@ import {
   verifyAuthTokenAndCreateSession,
 } from "../../packages/cloudflare-d1/index.js";
 import {
+  DEFAULT_AUTH_SWEEP_INTERVAL_MS,
   SCHEMA_MIGRATIONS_TABLE,
   applyAuthMigrations,
-  type DurableObjectStorageLike,
+  type DurableObjectAlarmStorageLike,
 } from "../../packages/cloudflare-do/index.js";
 import { generateMlKem768KeyPair } from "../../packages/core/pq-crypto.js";
 import { COMPATIBLE_D1_AUTH_TABLES, ISOLATED_TENANT_TABLES } from "../../packages/core/types.js";
@@ -86,7 +87,7 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
 
     await runInDurableObject<void, TestAuthDurableObject>(
       stubA,
-      async (instance, state: { storage: DurableObjectStorageLike }) => {
+      async (instance, state: { storage: DurableObjectAlarmStorageLike }) => {
         const tableRows = state.storage.sql
           .exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
           .toArray();
@@ -650,5 +651,166 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
       expect(deleted).toEqual({ deleted: true, suppressed: true });
       expect(await isEmailSuppressed(db, "founder@example.org")).toBe(true);
     });
+  });
+});
+
+describe("PQ-16 Durable Object alarm() session/nonce sweep (workerd)", () => {
+  it("sweeps expired records across all 6 tables, preserves active rows and email_suppressions, and reschedules", async () => {
+    const stub = env.AUTH_DO.getByName("pq16-alarm-sweep-periodic");
+    const nowMs = Date.now();
+    const past = new Date(nowMs - 3_600_000).toISOString();
+    const future = new Date(nowMs + 3_600_000).toISOString();
+
+    await runInDurableObject<void, TestAuthDurableObject>(stub, async (instance) => {
+      await instance.db.batch([
+        instance.db
+          .prepare(
+            "INSERT INTO community_members (id, email, created_at, updated_at) VALUES ('m-p', 'periodic@example.org', ?, ?)",
+          )
+          .bind(past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at) VALUES ('s-old', 'm-p', ?, ?, ?), ('s-live', 'm-p', ?, ?, ?)",
+          )
+          .bind(past, past, past, past, future, past),
+        instance.db
+          .prepare(
+            "INSERT INTO member_auth_tokens (token_hash, member_id, purpose, expires_at, consumed_at, created_at) VALUES ('t-old', 'm-p', 'magic_login', ?, NULL, ?), ('t-live', 'm-p', 'magic_login', ?, NULL, ?)",
+          )
+          .bind(past, past, future, past),
+        instance.db
+          .prepare(
+            "INSERT INTO member_webauthn_challenges (challenge_hash, member_id, ceremony, rp_id, expected_origin, expires_at, consumed_at, created_at) VALUES ('w-old', 'm-p', 'registration', 'auth.example.org', ?, ?, NULL, ?)",
+          )
+          .bind(ORIGIN, past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO ai_oauth_clients (client_id, client_name, redirect_uris, allowed_scopes, created_at, last_used_at) VALUES ('c-p', 'Client', '[\"http://127.0.0.1/cb\"]', '[\"mcp:read\"]', ?, ?)",
+          )
+          .bind(past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO ai_oauth_auth_codes (code_hash, member_id, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, expires_at, consumed_at, created_at) VALUES ('a-old', 'm-p', 'c-p', 'http://127.0.0.1/cb', 'ch', 'S256', '[\"mcp:read\"]', ?, NULL, ?)",
+          )
+          .bind(past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO ai_pairing_codes (code_hash, member_id, ai_client_id, scopes, expires_at, consumed_at, created_at) VALUES ('p-old', 'm-p', 'claude', '[\"mcp:read\"]', ?, ?, ?)",
+          )
+          .bind(future, past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO federation_auth_codes (code_hash, member_id, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, auth_time, expires_at, consumed_at, created_at) VALUES ('f-old', 'm-p', 'fed', 'https://app.example.org/cb', 'ch', 'S256', '[\"openid\"]', 1, ?, NULL, ?)",
+          )
+          .bind(past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO email_suppressions (email_sha256, reason, created_at) VALUES ('keep-do-hash', 'opt_out', ?)",
+          )
+          .bind(past),
+      ]);
+    });
+
+    const scheduled = await stub.ensureSweepAlarm({
+      intervalMs: DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+      nowMs,
+    });
+    expect(scheduled).toEqual({
+      scheduled: true,
+      alarmAt: nowMs + DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+    });
+    expect(await stub.getSweepAlarm()).toBe(nowMs + DEFAULT_AUTH_SWEEP_INTERVAL_MS);
+
+    // Non-forced call preserves existing alarm.
+    const preserved = await stub.ensureSweepAlarm({ intervalMs: 60_000, nowMs });
+    expect(preserved).toEqual({
+      scheduled: false,
+      alarmAt: nowMs + DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+    });
+
+    await stub.configureSweep({ intervalMs: DEFAULT_AUTH_SWEEP_INTERVAL_MS, nowMs });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    const result = await stub.getLastSweepResult();
+    expect(result?.totalDeleted).toBe(6);
+    expect(result?.counts).toEqual({
+      member_sessions: 1,
+      member_auth_tokens: 1,
+      member_webauthn_challenges: 1,
+      ai_oauth_auth_codes: 1,
+      ai_pairing_codes: 1,
+      federation_auth_codes: 1,
+    });
+    expect(result?.nextAlarmAt).toBe(nowMs + DEFAULT_AUTH_SWEEP_INTERVAL_MS);
+    expect(await stub.getSweepAlarm()).toBe(nowMs + DEFAULT_AUTH_SWEEP_INTERVAL_MS);
+
+    await runInDurableObject<void, TestAuthDurableObject>(stub, async (instance) => {
+      const sessions = await instance.db
+        .prepare("SELECT COUNT(*) AS n FROM member_sessions")
+        .first<{ n: number }>();
+      const tokens = await instance.db
+        .prepare("SELECT COUNT(*) AS n FROM member_auth_tokens")
+        .first<{ n: number }>();
+      const suppressions = await instance.db
+        .prepare("SELECT COUNT(*) AS n FROM email_suppressions")
+        .first<{ n: number }>();
+      expect(sessions?.n).toBe(1);
+      expect(tokens?.n).toBe(1);
+      expect(suppressions?.n).toBe(1);
+    });
+
+    expect(await stub.cancelSweepAlarm()).toBe(true);
+    expect(await stub.getSweepAlarm()).toBeNull();
+  });
+
+  it("stops rescheduling when rescheduleWhenIdle is false and all sweepable tables are empty", async () => {
+    const stub = env.AUTH_DO.getByName("pq16-alarm-sweep-idle");
+    const nowMs = Date.now();
+    const past = new Date(nowMs - 3_600_000).toISOString();
+    const future = new Date(nowMs + 3_600_000).toISOString();
+    const afterFutureMs = nowMs + 7_200_000;
+
+    await runInDurableObject<void, TestAuthDurableObject>(stub, async (instance) => {
+      await instance.db.batch([
+        instance.db
+          .prepare(
+            "INSERT INTO community_members (id, email, created_at, updated_at) VALUES ('m-i', 'idle@example.org', ?, ?)",
+          )
+          .bind(past, past),
+        instance.db
+          .prepare(
+            "INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at) VALUES ('s-i-old', 'm-i', ?, ?, ?), ('s-i-live', 'm-i', ?, ?, ?)",
+          )
+          .bind(past, past, past, past, future, past),
+      ]);
+    });
+
+    await stub.configureSweep({
+      intervalMs: 60_000,
+      rescheduleWhenIdle: false,
+      nowMs,
+    });
+    await stub.ensureSweepAlarm({ intervalMs: 60_000, nowMs });
+
+    // First alarm deletes expired session; active session keeps alarm scheduled.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const first = await stub.getLastSweepResult();
+    expect(first?.totalDeleted).toBe(1);
+    expect(first?.hasRemainingRecords).toBe(true);
+    expect(first?.nextAlarmAt).toBe(nowMs + 60_000);
+
+    // Advance past active session expiry; second alarm empties all tables and stops.
+    await stub.configureSweep({
+      intervalMs: 60_000,
+      rescheduleWhenIdle: false,
+      nowMs: afterFutureMs,
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const second = await stub.getLastSweepResult();
+    expect(second?.totalDeleted).toBe(1);
+    expect(second?.hasRemainingRecords).toBe(false);
+    expect(second?.nextAlarmAt).toBeNull();
+    expect(await stub.getSweepAlarm()).toBeNull();
+    expect(await runDurableObjectAlarm(stub)).toBe(false);
   });
 });

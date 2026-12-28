@@ -70,6 +70,7 @@
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:worker": "vitest run --project worker",
+    "bench:worker": "PQ_BENCH_REPORT=1 vitest run --project worker test/worker/cpu-budget.worker.test.ts",
     "check:pack": "node tools/check-pack.mjs",
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   },

@@ -34,7 +34,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-13 | `packages/totp/rotation.ts`, `tools/`, `docs/key-rotation.md` | Done ([#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57)) | PQ key generation, batched D1 envelope rotation, edge diagnostics tooling, and key-rotation runbook (`#56`) |
 | PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/`, `tools/check-pack.mjs` | Done ([#59](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/59)) | Runnable Cloudflare Worker example, `npm pack` subpath/TS smoke test, `CHANGELOG.md`, and trusted npm/`crates.io` release pipeline |
 | PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done ([#50](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/50)) | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
-| PQ-16 | `packages/cloudflare-do/`, `packages/core/` | Planned (`P2`) | Verify 10 ms Cloudflare Workers Free CPU budget and zero-cron DO `alarm()` session sweep compatibility |
+| PQ-16 | `packages/cloudflare-do/`, `test/worker/cpu-budget.worker.test.ts` | Done | `workerd` `10 ms` Free CPU budget benchmark (native PQ ops + auth routes) and zero-cron DO `alarm()` session/nonce sweep helper |
 
 ## Install
 
@@ -52,7 +52,7 @@ npm install @colorado-startups/post-quantum-encrypted-logins
 | --- | --- |
 | `@colorado-startups/post-quantum-encrypted-logins` / `./core` | `ML-DSA-65`, `ML-KEM-768`, `X25519MLKEM768` edge TLS check, constants |
 | `./cloudflare-d1` | D1 auth store, HTTP handlers, account lifecycle, `requireStepUp` |
-| `./cloudflare-do` | Durable Object SQLite (`SqlStorage`) adapter and ordered migrations |
+| `./cloudflare-do` | Durable Object SQLite (`SqlStorage`) adapter, ordered migrations, and zero-cron `alarm()` sweep (`createDurableObjectAuthSweeper`, `ensureAuthSweepAlarm`, `handleAuthSweepAlarm`) |
 | `./webauthn` | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback) |
 | `./totp` | `ML-KEM-768` encrypted TOTP MFA, recovery codes, batched rotation |
 | `./oauth` | Zero-dep WebCrypto OAuth 2.0/OIDC across 15 identity providers |
@@ -117,6 +117,86 @@ wrangler secret put PQ_KEM_PRIVATE_SEED_V1
 wrangler secret put PASSWORD_PEPPER
 ```
 
+## Workers Free (`10 ms`) vs Paid (`30M CPU ms`) CPU Budget & Zero-Cron DO Alarm Sweep
+
+Measured under local `workerd` (`@cloudflare/vitest-plugin` `1.11.2`, `compatibility_flags = ["webcrypto_modern_algorithms"]`, reproducible with `npm run bench:worker`). Because `workerd` quantizes `performance.now()` to `1 ms` ticks, fast native primitives are amortized over `20` to `100` operations per sample (`Samples x Ops`). Production Cloudflare Workers freeze timers between I/O for Spectre mitigation and run on varying edge CPUs, so confirm production **CPU time P99** in the Cloudflare Dashboard **Metrics** tab or via `wrangler dev` + Chrome DevTools CPU Profiler.
+
+### Native `workerd` Cryptographic Primitives
+
+| Operation | Algorithm | Samples x Ops | Local p50 (ms/op) | Local p95 (ms/op) | max (ms/op) | `10 ms` Free CPU Fit |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ML-DSA-65` keygen | FIPS 204 | 5x20 | 0.050 | 0.050 | 0.050 | Under `10 ms` |
+| `ML-DSA-65` seed import + pubkey | FIPS 204 | 5x20 | 0.050 | 0.050 | 0.050 | Under `10 ms` |
+| `ML-DSA-65` token sign (`v2`) | FIPS 204 | 5x20 | 0.200 | 0.200 | 0.200 | Under `10 ms` |
+| `ML-DSA-65` token verify (`v2`) | FIPS 204 | 5x50 | 0.100 | 0.140 | 0.140 | Under `10 ms` |
+| `ML-KEM-768` keygen | FIPS 203 | 5x100 | 0.020 | 0.020 | 0.020 | Under `10 ms` |
+| `ML-KEM-768` encapsulate | FIPS 203 | 5x100 | 0.010 | 0.010 | 0.010 | Under `10 ms` |
+| `ML-KEM-768` decapsulate | FIPS 203 | 5x100 | 0.010 | 0.010 | 0.010 | Under `10 ms` |
+| Envelope encrypt (`pqe1`) | `ML-KEM-768` + `HKDF` + `AES-256-GCM` | 5x50 | 0.040 | 0.040 | 0.040 | Under `10 ms` |
+| Envelope decrypt (`pqe1`) | `ML-KEM-768` + `HKDF` + `AES-256-GCM` | 5x50 | 0.040 | 0.060 | 0.060 | Under `10 ms` |
+| Envelope rotate (`pqe1`) | `ML-KEM-768` decaps + encaps | 5x25 | 0.080 | 0.080 | 0.080 | Under `10 ms` |
+| Password hash | `PBKDF2-SHA256` (`100k`) + HMAC pepper | 5x1 | 6.000 | 6.000 | 6.000 | Headroom tight |
+| Password verify | `PBKDF2-SHA256` (`100k`) + HMAC pepper | 5x1 | 6.000 | 7.000 | 7.000 | Headroom tight |
+
+### Core Auth Routes & DO Alarm Sweep (`workerd` + D1/SQLite)
+
+| Route / Operation | Crypto + Storage Work | Samples x Ops | Local p50 (ms/op) | Local p95 (ms/op) | Tier Guidance |
+| --- | --- | --- | --- | --- | --- |
+| `GET /api/auth/me` | SHA-256 session cookie + D1 read | 10x1 | 0.000 | 1.000 | Free OK |
+| `POST /api/auth/join` (magic-link) | CSPRNG token + D1 batch write | 10x1 | 1.000 | 1.000 | Free OK |
+| `POST /api/auth/join` (password) | `PBKDF2-SHA256` (`100k`) + D1 batch write | 5x1 | 7.000 | 8.000 | Prefer Paid or passwordless |
+| `POST /api/auth/verify` | Atomic D1 token redeem + session create | 10x1 | 0.000 | 1.000 | Free OK |
+| `POST /api/auth/login` (magic-link) | SHA-256 token + D1 write | 10x1 | 0.000 | 1.000 | Free OK |
+| `POST /api/auth/login` (password) | `PBKDF2-SHA256` (`100k`) + D1 session write | 5x1 | 7.000 | 7.000 | Prefer Paid or passwordless |
+| `POST /api/auth/totp/enroll` | `ML-KEM-768` `encryptEnvelope` + D1 write | 10x1 | 1.000 | 1.000 | Free OK |
+| `POST /api/auth/totp/verify` | `ML-KEM-768` decrypt + TOTP + `ML-DSA-65` sign | 10x1 | 1.000 | 1.000 | Free OK |
+| `POST /api/federation/assertion` | D1 session read + `ML-DSA-65` `v2` sign | 10x1 | 0.000 | 1.000 | Free OK |
+| `verifyVerifiedSessionRequest` | `ML-DSA-65` `v2` assertion verify | 5x50 | 0.100 | 0.120 | Free OK |
+| `GET /.well-known/jwks.json` | Public `AKP` JWKS JSON response | 10x1 | 0.000 | 1.000 | Free OK |
+| `DELETE /api/auth/account` | Atomic D1 multi-table delete + suppression | 10x1 | 1.000 | 2.000 | Free OK |
+| DO `alarm()` sweep (6 tables) | `pruneExpiredAuthRecords` + `setAlarm` | 10x1 | 1.000 | 1.000 | Zero Cron Triggers |
+
+### Free vs Paid Guidance
+
+| Plan | Limits | Recommendation |
+| --- | --- | --- |
+| **Workers Free (`$0/mo`)** | `10 ms` CPU/invocation, `5` Cron Triggers/account | Native `ML-DSA-65` and `ML-KEM-768` are sub-millisecond (`0.010` to `0.200 ms/op` locally) and are not the bottleneck. Passwordless flows (magic-link, WebAuthn L3 passkeys, OAuth 2.0/OIDC), `ML-DSA-65` assertions, `ML-KEM-768` TOTP, and DO sweeps fit comfortably inside `10 ms`. Cache imported `CryptoKey` objects at isolate/module scope instead of re-importing seeds per request. |
+| **Workers Paid (`$5/mo`)** | `30M CPU ms`/month included, `30 s` default CPU cap (configurable up to `5 min`) | Recommended when enabling `100,000`-iteration `PBKDF2-SHA256` password login/signup at scale (`6` to `8 ms` locally, leaving narrow margin against `10 ms` on slower edge hardware). |
+| **Zero-cron cleanup** | `0` Cron Triggers consumed | Use `createDurableObjectAuthSweeper` / `handleAuthSweepAlarm` (with `rescheduleWhenIdle: false` on per-tenant DOs) to prune the 6 consumable auth tables without touching `email_suppressions` or `founders_waitlist`. Pass `db: env.DB` when using a singleton DO to sweep D1. |
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import {
+  applyAuthMigrations,
+  createDurableObjectAuthSweeper,
+  type DurableObjectAlarmStorageLike,
+  type DurableObjectAuthSweeper,
+} from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-do";
+
+export class AuthTenantDO extends DurableObject {
+  private readonly sweeper: DurableObjectAuthSweeper;
+
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env);
+    this.sweeper = createDurableObjectAuthSweeper(ctx.storage as DurableObjectAlarmStorageLike, {
+      intervalMs: 60 * 60 * 1000,
+      rescheduleWhenIdle: false,
+    });
+    void ctx.blockConcurrencyWhile(async () => {
+      applyAuthMigrations(ctx.storage);
+    });
+  }
+
+  async ensureSweepScheduled(): Promise<void> {
+    await this.sweeper.ensureScheduled();
+  }
+
+  async alarm(): Promise<void> {
+    await this.sweeper.alarm();
+  }
+}
+```
+
 ## D1 Auth Schema Compatibility & Tenant Isolation
 
 Designed to stay drop-in compatible with the `Colorado-Startups/website` D1 community auth schema while enforcing strict multi-tenant and Founders Guild isolation:
@@ -141,6 +221,7 @@ npm run typecheck
 npm run build
 npm run test:unit
 npm run test:worker
+npm run bench:worker
 npm run check:pack
 npm run check:rust
 ```

@@ -3,10 +3,18 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+  MAX_AUTH_SWEEP_INTERVAL_MS,
+  MIN_AUTH_SWEEP_INTERVAL_MS,
   SCHEMA_MIGRATIONS_TABLE,
   applyAuthMigrations,
   assertSqlIsolatesTenantTables,
   createDurableObjectAuthDb,
+  createDurableObjectAuthSweeper,
+  ensureAuthSweepAlarm,
+  handleAuthSweepAlarm,
+  type AuthSweepAlarmResult,
+  type DurableObjectAlarmStorageLike,
   type DurableObjectStorageLike,
   type SqlStorageCursorLike,
 } from "../../packages/cloudflare-do/index.js";
@@ -322,6 +330,270 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
       .bind("m2")
       .first();
     expect(rolledBack).toBeNull();
+    db.close();
+  });
+});
+
+function createNodeSqliteAlarmStorage(options?: {
+  includeDeleteAlarm?: boolean;
+  onExec?: (query: string) => void;
+}): {
+  db: DatabaseSync;
+  storage: DurableObjectAlarmStorageLike;
+  getAlarmValue: () => number | null;
+  setAlarmCalls: number[];
+  deleteAlarmCalls: () => number;
+} {
+  const { db, storage: baseStorage } = createNodeSqliteStorage();
+  let alarmAt: number | null = null;
+  const setAlarmCalls: number[] = [];
+  let deleteCalls = 0;
+
+  const storage: DurableObjectAlarmStorageLike = {
+    sql: {
+      exec(query: string, ...bindings: unknown[]) {
+        options?.onExec?.(query);
+        return baseStorage.sql.exec(query, ...bindings);
+      },
+    },
+    transactionSync<T>(closure: () => T): T {
+      return baseStorage.transactionSync(closure);
+    },
+    async getAlarm(): Promise<number | null> {
+      return alarmAt;
+    },
+    async setAlarm(scheduledTime: number | Date): Promise<void> {
+      const epochMs = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+      alarmAt = epochMs;
+      setAlarmCalls.push(epochMs);
+    },
+    ...(options?.includeDeleteAlarm !== false
+      ? {
+          async deleteAlarm(): Promise<void> {
+            deleteCalls += 1;
+            alarmAt = null;
+          },
+        }
+      : {}),
+  };
+
+  return {
+    db,
+    storage,
+    getAlarmValue: () => alarmAt,
+    setAlarmCalls,
+    deleteAlarmCalls: () => deleteCalls,
+  };
+}
+
+function seedSixSweepableTables(db: DatabaseSync, past: string, future: string): void {
+  db.exec(`
+    INSERT INTO community_members (id, email, created_at, updated_at)
+    VALUES ('m-sweep', 'sweep@example.org', '${past}', '${past}');
+    INSERT INTO member_sessions (token_hash, member_id, created_at, expires_at, last_seen_at)
+    VALUES ('s-exp', 'm-sweep', '${past}', '${past}', '${past}'),
+           ('s-act', 'm-sweep', '${past}', '${future}', '${past}');
+    INSERT INTO member_auth_tokens (token_hash, member_id, purpose, expires_at, consumed_at, created_at)
+    VALUES ('t-exp', 'm-sweep', 'magic_login', '${past}', NULL, '${past}'),
+           ('t-act', 'm-sweep', 'magic_login', '${future}', NULL, '${past}');
+    INSERT INTO member_webauthn_challenges (challenge_hash, member_id, ceremony, rp_id, expected_origin, expires_at, consumed_at, created_at)
+    VALUES ('w-exp', 'm-sweep', 'registration', 'auth.example.org', 'https://auth.example.org', '${past}', NULL, '${past}'),
+           ('w-act', 'm-sweep', 'registration', 'auth.example.org', 'https://auth.example.org', '${future}', NULL, '${past}');
+    INSERT INTO ai_oauth_clients (client_id, client_name, redirect_uris, allowed_scopes, created_at, last_used_at)
+    VALUES ('c-sweep', 'Client', '["http://127.0.0.1/cb"]', '["mcp:read"]', '${past}', '${past}');
+    INSERT INTO ai_oauth_auth_codes (code_hash, member_id, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, expires_at, consumed_at, created_at)
+    VALUES ('a-exp', 'm-sweep', 'c-sweep', 'http://127.0.0.1/cb', 'ch', 'S256', '["mcp:read"]', '${past}', NULL, '${past}'),
+           ('a-act', 'm-sweep', 'c-sweep', 'http://127.0.0.1/cb', 'ch', 'S256', '["mcp:read"]', '${future}', NULL, '${past}');
+    INSERT INTO ai_pairing_codes (code_hash, member_id, ai_client_id, scopes, expires_at, consumed_at, created_at)
+    VALUES ('p-con', 'm-sweep', 'claude', '["mcp:read"]', '${future}', '${past}', '${past}'),
+           ('p-act', 'm-sweep', 'claude', '["mcp:read"]', '${future}', NULL, '${past}');
+    INSERT INTO federation_auth_codes (code_hash, member_id, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, auth_time, expires_at, consumed_at, created_at)
+    VALUES ('f-exp', 'm-sweep', 'fed', 'https://app.example.org/cb', 'ch', 'S256', '["openid"]', 1, '${past}', NULL, '${past}'),
+           ('f-act', 'm-sweep', 'fed', 'https://app.example.org/cb', 'ch', 'S256', '["openid"]', 1, '${future}', NULL, '${past}');
+    INSERT INTO email_suppressions (email_sha256, reason, created_at)
+    VALUES ('supp-keep', 'opt_out', '${past}');
+  `);
+}
+
+describe("PQ-16 zero-cron Durable Object alarm() sweep helper", () => {
+  it("ensureAuthSweepAlarm schedules, preserves existing alarms unless forced, and validates bounds", async () => {
+    const { db, storage, getAlarmValue, setAlarmCalls } = createNodeSqliteAlarmStorage();
+    const now = new Date("2026-12-28T12:00:00.000Z");
+
+    const first = await ensureAuthSweepAlarm(storage, { now });
+    expect(first).toEqual({
+      scheduled: true,
+      alarmAt: now.getTime() + DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+    });
+    expect(getAlarmValue()).toBe(first.alarmAt);
+    expect(setAlarmCalls).toHaveLength(1);
+
+    // Existing alarm preserved when force is omitted/false.
+    const preserved = await ensureAuthSweepAlarm(storage, {
+      intervalMs: MIN_AUTH_SWEEP_INTERVAL_MS,
+      now,
+    });
+    expect(preserved).toEqual({ scheduled: false, alarmAt: first.alarmAt });
+    expect(setAlarmCalls).toHaveLength(1);
+
+    // force: true overwrites existing alarm.
+    const forced = await ensureAuthSweepAlarm(storage, {
+      intervalMs: MIN_AUTH_SWEEP_INTERVAL_MS,
+      force: true,
+      now,
+    });
+    expect(forced).toEqual({
+      scheduled: true,
+      alarmAt: now.getTime() + MIN_AUTH_SWEEP_INTERVAL_MS,
+    });
+    expect(getAlarmValue()).toBe(forced.alarmAt);
+    expect(setAlarmCalls).toHaveLength(2);
+
+    // Reject invalid intervals before touching storage.
+    for (const bad of [
+      MIN_AUTH_SWEEP_INTERVAL_MS - 1,
+      MAX_AUTH_SWEEP_INTERVAL_MS + 1,
+      0,
+      -60_000,
+      60_000.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      await expect(ensureAuthSweepAlarm(storage, { intervalMs: bad })).rejects.toThrow(RangeError);
+      await expect(handleAuthSweepAlarm(storage, { intervalMs: bad })).rejects.toThrow(RangeError);
+    }
+
+    db.close();
+  });
+
+  it("prunes all 6 sweepable tables, preserves active rows and email_suppressions, reschedules, and isolates founders_waitlist", async () => {
+    const executedQueries: string[] = [];
+    const { db, storage, setAlarmCalls } = createNodeSqliteAlarmStorage({
+      onExec: (query) => executedQueries.push(query),
+    });
+    applyAuthMigrations(storage);
+
+    // Create founders_waitlist directly on raw SQLite (bypassing adapter) to prove sweep never touches it.
+    db.exec(`
+      CREATE TABLE founders_waitlist (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+      INSERT INTO founders_waitlist (id, email) VALUES ('fw-1', 'isolated@example.org');
+    `);
+
+    const now = new Date("2026-12-28T12:00:00.000Z");
+    const past = "2026-12-28T11:00:00.000Z";
+    const future = "2026-12-28T13:00:00.000Z";
+    seedSixSweepableTables(db, past, future);
+    executedQueries.length = 0;
+
+    let observed: AuthSweepAlarmResult | null = null;
+    const res = await handleAuthSweepAlarm(storage, {
+      intervalMs: 120_000,
+      now,
+      onSwept: (r) => {
+        observed = r;
+        throw new Error("observability hook failure must not break sweep");
+      },
+    });
+
+    expect(res.totalDeleted).toBe(6);
+    expect(res.counts).toEqual({
+      member_sessions: 1,
+      member_auth_tokens: 1,
+      member_webauthn_challenges: 1,
+      ai_oauth_auth_codes: 1,
+      ai_pairing_codes: 1,
+      federation_auth_codes: 1,
+    });
+    expect(res.nextAlarmAt).toBe(now.getTime() + 120_000);
+    expect(observed).toEqual(res);
+    expect(setAlarmCalls).toEqual([now.getTime() + 120_000]);
+
+    // Verify founders_waitlist was never referenced or modified.
+    for (const q of executedQueries) {
+      expect(q.toLowerCase()).not.toContain("founders_waitlist");
+    }
+    const fwRow = db.prepare("SELECT id, email FROM founders_waitlist").get() as {
+      id: string;
+      email: string;
+    };
+    expect(fwRow).toEqual({ id: "fw-1", email: "isolated@example.org" });
+
+    // Verify email_suppressions and active rows remain.
+    expect((db.prepare("SELECT COUNT(*) AS n FROM email_suppressions").get() as { n: number }).n).toBe(1);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM member_sessions").get() as { n: number }).n).toBe(1);
+
+    // reschedule: false runs once without scheduling another alarm.
+    const oneShot = await handleAuthSweepAlarm(storage, {
+      reschedule: false,
+      now: new Date("2026-12-28T14:00:00.000Z"),
+    });
+    expect(oneShot.totalDeleted).toBe(6);
+    expect(oneShot.nextAlarmAt).toBeNull();
+    expect(setAlarmCalls).toHaveLength(1);
+
+    db.close();
+  });
+
+  it("supports rescheduleWhenIdle: false, external D1 db override, and cancel()", async () => {
+    const { db, storage, getAlarmValue, deleteAlarmCalls } = createNodeSqliteAlarmStorage();
+    applyAuthMigrations(storage);
+    db.exec(`
+      CREATE TABLE founders_waitlist (id TEXT PRIMARY KEY);
+      INSERT INTO founders_waitlist (id) VALUES ('fw-idle');
+    `);
+
+    const past = "2026-12-28T11:00:00.000Z";
+    const future = "2026-12-28T13:00:00.000Z";
+    seedSixSweepableTables(db, past, future);
+
+    const sweeper = createDurableObjectAuthSweeper(storage, {
+      intervalMs: 60_000,
+      rescheduleWhenIdle: false,
+    });
+
+    const firstNow = new Date("2026-12-28T12:00:00.000Z");
+    const first = await sweeper.alarm({ now: firstNow });
+    expect(first.totalDeleted).toBe(6);
+    expect(first.hasRemainingRecords).toBe(true);
+    expect(first.nextAlarmAt).toBe(firstNow.getTime() + 60_000);
+
+    // Cancel clears the alarm and reports true.
+    expect(await sweeper.cancel()).toBe(true);
+    expect(deleteAlarmCalls()).toBe(1);
+    expect(getAlarmValue()).toBeNull();
+
+    // Advance past future: deletes remaining 6 rows and stops rescheduling because idle.
+    const idleSweep = await sweeper.alarm({ now: new Date("2026-12-28T14:00:00.000Z") });
+    expect(idleSweep.totalDeleted).toBe(6);
+    expect(idleSweep.hasRemainingRecords).toBe(false);
+    expect(idleSweep.nextAlarmAt).toBeNull();
+    expect(getAlarmValue()).toBeNull();
+    expect((db.prepare("SELECT COUNT(*) AS n FROM founders_waitlist").get() as { n: number }).n).toBe(1);
+
+    // Missing deleteAlarm returns false cleanly.
+    const noDelete = createNodeSqliteAlarmStorage({ includeDeleteAlarm: false });
+    expect(await createDurableObjectAuthSweeper(noDelete.storage).cancel()).toBe(false);
+    noDelete.db.close();
+
+    // External D1 db override sweeps external DB while storing alarm on DO storage.
+    const external = createNodeSqliteAlarmStorage();
+    applyAuthMigrations(external.storage);
+    seedSixSweepableTables(external.db, past, future);
+    const externalDb = createDurableObjectAuthDb(external.storage);
+
+    const alarmHost = createNodeSqliteAlarmStorage();
+    const extRes = await handleAuthSweepAlarm(alarmHost.storage, {
+      db: externalDb,
+      intervalMs: 300_000,
+      now: firstNow,
+    });
+    expect(extRes.totalDeleted).toBe(6);
+    expect(extRes.nextAlarmAt).toBe(firstNow.getTime() + 300_000);
+    expect(alarmHost.getAlarmValue()).toBe(firstNow.getTime() + 300_000);
+    expect((external.db.prepare("SELECT COUNT(*) AS n FROM member_sessions").get() as { n: number }).n).toBe(1);
+
+    external.db.close();
+    alarmHost.db.close();
     db.close();
   });
 });

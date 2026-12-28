@@ -36,6 +36,7 @@ export default defineConfig(async () => {
               miniflare: {
                 bindings: {
                   TEST_MIGRATIONS: migrations,
+                  PQ_BENCH_REPORT: process.env["PQ_BENCH_REPORT"] ?? "",
                 },
               },
             }),
