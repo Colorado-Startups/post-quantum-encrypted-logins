@@ -12,15 +12,21 @@ import {
   buildProtectedResourceMetadata,
   buildWwwAuthenticateHeader,
   DEFAULT_AI_CONNECTOR_SCOPES,
+  fetchCimdClientMetadata,
   generatePairingCode,
   hasRequiredScopes,
   hashPairingCode,
   isAiClientId,
+  isCimdClientId,
+  isSafePublicHttpsUrl,
   isValidOAuth21RedirectUri,
   matchesRegisteredRedirectUri,
+  MAX_CIMD_BODY_BYTES,
   normalizePairingCode,
+  normalizeResourceUrl,
   parseScopeString,
   resolveAiClientId,
+  resourceMatches,
   validateRequestedScopes,
 } from "../../packages/ai-connectors/index.js";
 import { ISOLATED_TENANT_TABLES } from "../../packages/core/types.js";
@@ -118,6 +124,7 @@ describe("ai-connectors registry and metadata", () => {
     });
     expect(asMeta.code_challenge_methods_supported).toEqual(["S256"]);
     expect(asMeta.token_endpoint_auth_methods_supported).toEqual(["none"]);
+    expect(asMeta.client_id_metadata_document_supported).toBe(true);
 
     const hdr = buildWwwAuthenticateHeader({
       resourceMetadataUrl: "https://auth.example.org/.well-known/oauth-protected-resource",
@@ -173,5 +180,159 @@ describe("ai-connectors registry and metadata", () => {
     expect(await hashPairingCode(code, "pepper-a")).not.toBe(
       await hashPairingCode(code, "pepper-b"),
     );
+  });
+
+  it("validates CIMD URLs safely against SSRF and rejects unsafe fetches", async () => {
+    expect(isCimdClientId("https://demo-mcp.example/oauth/client-metadata.json")).toBe(true);
+    expect(isSafePublicHttpsUrl("https://demo-mcp.example/")).not.toBeNull();
+
+    const blocked = [
+      "http://demo-mcp.example/oauth/client-metadata.json",
+      "https://localhost/client.json",
+      "https://sub.localhost/client.json",
+      "https://service.local/client.json",
+      "https://api.internal/client.json",
+      "https://metadata.google.internal/computeMetadata/v1/",
+      "https://router.home.arpa/client.json",
+      "https://box.localdomain/client.json",
+      "https://127.0.0.1/client.json",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://10.0.0.1/client.json",
+      "https://192.168.1.1/client.json",
+      "https://[::1]/client.json",
+      "https://[fc00::1]/client.json",
+      "https://2130706433/client.json",
+      "https://0x7f000001/client.json",
+      "https://0177.0.0.1/client.json",
+      "https://demo-mcp.example:8443/client.json",
+      "https://user:pass@demo-mcp.example/client.json",
+      "https://demo-mcp.example/client.json#frag",
+      "https://demo-mcp.example/",
+      "https://demo-mcp.example",
+      "https://demo-mcp.example/../admin.json",
+      "https://demo-mcp.example/a\\..\\b",
+      "https://demo-mcp.example/./client.json",
+      "https://demo-mcp.example/%2e%2e/admin.json",
+      "https://demo-mcp.example./client.json",
+      "https://intranet/client.json",
+    ];
+    for (const url of blocked) {
+      expect(isCimdClientId(url), url).toBe(false);
+    }
+
+    const clientId = "https://demo-mcp.example/oauth/client-metadata.json";
+    const okRes = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async (input, init) => {
+        expect(String(input)).toBe(clientId);
+        expect(init?.redirect).toBe("manual");
+        expect(init?.credentials).toBe("omit");
+        return new Response(
+          JSON.stringify({
+            client_id: clientId,
+            client_name: "Demo MCP App",
+            client_uri: "https://demo-mcp.example",
+            redirect_uris: ["http://127.0.0.1:43123/callback"],
+            token_endpoint_auth_method: "none",
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            scope: "mcp:read mcp:tools",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } },
+        );
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.metadata.clientName).toBe("Demo MCP App");
+      expect(okRes.metadata.clientHost).toBe("demo-mcp.example");
+      expect(okRes.metadata.allowedScopes).toEqual(["mcp:read", "mcp:tools"]);
+    }
+
+    const redir = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async () =>
+        new Response(null, { status: 302, headers: { Location: "https://evil.example/meta.json" } }),
+    });
+    expect(redir).toEqual({ ok: false, code: "cimd_fetch_failed" });
+
+    const html = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async () =>
+        new Response("{}", { status: 200, headers: { "Content-Type": "text/html" } }),
+    });
+    expect(html).toEqual({ ok: false, code: "invalid_client_metadata" });
+
+    const big = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async () =>
+        new Response("x".repeat(MAX_CIMD_BODY_BYTES + 100), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    expect(big).toEqual({ ok: false, code: "invalid_client_metadata" });
+
+    const mismatch = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            client_id: "https://other.example/meta.json",
+            redirect_uris: ["http://127.0.0.1/cb"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    expect(mismatch).toEqual({ ok: false, code: "invalid_client_metadata" });
+
+    const confidential = await fetchCimdClientMetadata(clientId, {
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            client_id: clientId,
+            token_endpoint_auth_method: "client_secret_basic",
+            redirect_uris: ["http://127.0.0.1/cb"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    expect(confidential).toEqual({ ok: false, code: "invalid_client_metadata" });
+  });
+
+  it("canonicalizes HTTP(S) resource URLs and matches subpaths safely", () => {
+    expect(normalizeResourceUrl("HTTPS://AUTH.EXAMPLE.ORG:443/mcp")).toBe(
+      "https://auth.example.org/mcp",
+    );
+    expect(normalizeResourceUrl("HTTP://LOCALHOST:80/mcp")).toBe("http://localhost/mcp");
+    expect(normalizeResourceUrl("https://MCP.EXAMPLE.ORG:443/")).toBe("https://mcp.example.org");
+    expect(normalizeResourceUrl("https://mcp.example.org")).toBe("https://mcp.example.org");
+    expect(normalizeResourceUrl("https://auth.example.org:8443/mcp?v=1")).toBe(
+      "https://auth.example.org:8443/mcp?v=1",
+    );
+    expect(normalizeResourceUrl("https://user:pass@auth.example.org/mcp")).toBeNull();
+    expect(normalizeResourceUrl("https://auth.example.org/mcp#frag")).toBeNull();
+    expect(normalizeResourceUrl("ftp://auth.example.org/mcp")).toBeNull();
+    expect(normalizeResourceUrl("   ")).toBeNull();
+
+    expect(
+      resourceMatches("https://AUTH.EXAMPLE.ORG:443/mcp", "https://auth.example.org/mcp"),
+    ).toBe(true);
+    expect(
+      resourceMatches("https://auth.example.org/mcp", "https://auth.example.org/mcp/alpha"),
+    ).toBe(true);
+    expect(
+      resourceMatches("https://auth.example.org/mcp/", "https://auth.example.org/mcp"),
+    ).toBe(true);
+    expect(
+      resourceMatches("https://auth.example.org/mcp/alpha", "https://auth.example.org/mcp/beta"),
+    ).toBe(false);
+    expect(
+      resourceMatches("https://auth.example.org/mcp", "https://auth.example.org/other"),
+    ).toBe(false);
+    expect(
+      resourceMatches("https://auth.example.org/mcp", "https://evil.example/mcp"),
+    ).toBe(false);
+    expect(
+      resourceMatches("https://auth.example.org/mcp?x=1", "https://auth.example.org/mcp/alpha"),
+    ).toBe(false);
+    expect(
+      resourceMatches("https://auth.example.org/mcp", "https://auth.example.org/mcp/alpha#frag"),
+    ).toBe(false);
   });
 });

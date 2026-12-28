@@ -14,6 +14,15 @@ import {
 } from "../cloudflare-d1/index.js";
 import { verifyPkceS256 } from "../oauth/crypto.js";
 import {
+  DEFAULT_CIMD_CACHE_TTL_SECONDS,
+  fetchCimdClientMetadata,
+  isCimdClientId,
+  MAX_CIMD_URL_LENGTH,
+  normalizeResourceUrl,
+  resourceMatches,
+  type CimdClientMetadata,
+} from "./cimd.js";
+import {
   generatePairingCode,
   hashPairingCode,
   isValidOAuth21RedirectUri,
@@ -35,6 +44,74 @@ export const AI_CONNECTOR_D1_TABLES = [
 ] as const;
 
 export type AiConnectorD1Table = (typeof AI_CONNECTOR_D1_TABLES)[number];
+
+export const AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS ai_oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_name TEXT NOT NULL,
+    ai_client_id TEXT,
+    redirect_uris TEXT NOT NULL,
+    allowed_scopes TEXT NOT NULL,
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none' CHECK (token_endpoint_auth_method = 'none'),
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_oauth_clients_last_used ON ai_oauth_clients(last_used_at)`,
+  `CREATE TABLE IF NOT EXISTS ai_oauth_auth_codes (
+    code_hash TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES community_members(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES ai_oauth_clients(client_id) ON DELETE CASCADE,
+    ai_client_id TEXT,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    code_challenge_method TEXT NOT NULL CHECK (code_challenge_method = 'S256'),
+    scopes TEXT NOT NULL,
+    resource TEXT,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_oauth_auth_codes_expires_at ON ai_oauth_auth_codes(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_oauth_auth_codes_member_id ON ai_oauth_auth_codes(member_id)`,
+  `CREATE TABLE IF NOT EXISTS ai_pairing_codes (
+    code_hash TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES community_members(id) ON DELETE CASCADE,
+    ai_client_id TEXT NOT NULL,
+    label TEXT,
+    scopes TEXT NOT NULL,
+    resource TEXT,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_pairing_codes_member_id ON ai_pairing_codes(member_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_pairing_codes_expires_at ON ai_pairing_codes(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS ai_client_grants (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES community_members(id) ON DELETE CASCADE,
+    client_id TEXT REFERENCES ai_oauth_clients(client_id) ON DELETE SET NULL,
+    ai_client_id TEXT,
+    label TEXT,
+    link_method TEXT NOT NULL CHECK (link_method IN ('oauth21_dcr', 'pairing_code')),
+    scopes TEXT NOT NULL,
+    resource TEXT,
+    access_token_hash TEXT NOT NULL UNIQUE,
+    refresh_token_hash TEXT UNIQUE,
+    access_expires_at TEXT NOT NULL,
+    refresh_expires_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_used_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_client_grants_member_id ON ai_client_grants(member_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_client_grants_member_client ON ai_client_grants(member_id, ai_client_id)`,
+];
+
+export const AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS: readonly string[] = [
+  `ALTER TABLE ai_client_grants ADD COLUMN refresh_scopes TEXT`,
+  `UPDATE ai_client_grants SET refresh_scopes = scopes WHERE refresh_scopes IS NULL`,
+];
 
 export const AI_CONNECTOR_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS ai_oauth_clients (
@@ -85,6 +162,7 @@ export const AI_CONNECTOR_SCHEMA_STATEMENTS: readonly string[] = [
     label TEXT,
     link_method TEXT NOT NULL CHECK (link_method IN ('oauth21_dcr', 'pairing_code')),
     scopes TEXT NOT NULL,
+    refresh_scopes TEXT,
     resource TEXT,
     access_token_hash TEXT NOT NULL UNIQUE,
     refresh_token_hash TEXT UNIQUE,
@@ -167,6 +245,7 @@ interface AiGrantRow {
   label: string | null;
   link_method: "oauth21_dcr" | "pairing_code";
   scopes: string;
+  refresh_scopes: string | null;
   resource: string | null;
   access_token_hash: string;
   refresh_token_hash: string | null;
@@ -178,7 +257,7 @@ interface AiGrantRow {
   last_used_at: string | null;
 }
 
-type SafeAiGrantRow = Omit<AiGrantRow, "access_token_hash" | "refresh_token_hash">;
+type SafeAiGrantRow = Omit<AiGrantRow, "access_token_hash" | "refresh_token_hash" | "refresh_scopes">;
 
 export interface SafeAiClientGrant {
   id: string;
@@ -243,17 +322,59 @@ function sanitizeOptionalLabel(raw: string | null | undefined, maxLen = 80): str
 }
 
 function sanitizeOptionalResource(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = raw.trim();
-  if (cleaned.length === 0 || cleaned.length > 512) return null;
-  try {
-    const parsed = new URL(cleaned);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (parsed.hash !== "") return null;
-    return cleaned;
-  } catch {
-    return null;
-  }
+  return normalizeResourceUrl(raw);
+}
+
+async function ensureOAuthClientCapacity(
+  db: D1LikeDatabase,
+  pool: "dcr" | "cimd",
+  maxClients: number,
+  nowIso: string,
+): Promise<boolean> {
+  const poolPredicate =
+    pool === "cimd" ? "client_id LIKE 'https://%'" : "client_id NOT LIKE 'https://%'";
+  const aliasPredicate =
+    pool === "cimd" ? "c.client_id LIKE 'https://%'" : "c.client_id NOT LIKE 'https://%'";
+
+  // Keep CIMD metadata cache entries in a separate quota/eviction pool from
+  // durable DCR registrations so unapproved CIMD previews never evict DCR apps.
+  const countRow = await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM ai_oauth_clients WHERE ${poolPredicate}`)
+    .first<{ cnt: number }>();
+  let currentCount = countRow?.cnt ?? 0;
+  if (currentCount < maxClients) return true;
+
+  const excess = currentCount - maxClients + 1;
+  const evictedIdle = await db
+    .prepare(
+      `DELETE FROM ai_oauth_clients
+       WHERE client_id IN (
+         SELECT c.client_id
+         FROM ai_oauth_clients c
+         WHERE ${aliasPredicate}
+         AND NOT EXISTS (
+           SELECT 1 FROM ai_client_grants g
+           WHERE g.client_id = c.client_id
+             AND g.revoked_at IS NULL
+             AND (
+               g.access_expires_at > ?
+               OR (g.refresh_expires_at IS NOT NULL AND g.refresh_expires_at > ?)
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM ai_oauth_auth_codes a
+           WHERE a.client_id = c.client_id
+             AND a.consumed_at IS NULL
+             AND a.expires_at > ?
+         )
+         ORDER BY c.last_used_at ASC, c.created_at ASC
+         LIMIT ?
+       )`,
+    )
+    .bind(nowIso, nowIso, nowIso, excess)
+    .run();
+  currentCount -= evictedIdle.meta.changes ?? 0;
+  return currentCount < maxClients;
 }
 
 export async function registerDcrClient(
@@ -326,48 +447,9 @@ export async function registerDcrClient(
 
   const maxClients = Math.max(1, opts?.maxClients ?? DEFAULT_MAX_DCR_CLIENTS);
   const nowIso = (opts?.now ?? new Date()).toISOString();
-
-  // Enforce LRU cap before inserting a new DCR client. Only evict idle
-  // clients with no active access/refresh grants and no unexpired auth codes;
-  // never evict active clients (deleting them breaks refresh tokens via ON DELETE SET NULL).
-  const countRow = await db
-    .prepare("SELECT COUNT(*) AS cnt FROM ai_oauth_clients")
-    .first<{ cnt: number }>();
-  let currentCount = countRow?.cnt ?? 0;
-
-  if (currentCount >= maxClients) {
-    const excess = currentCount - maxClients + 1;
-    const evictedIdle = await db
-      .prepare(
-        `DELETE FROM ai_oauth_clients
-         WHERE client_id IN (
-           SELECT c.client_id
-           FROM ai_oauth_clients c
-           WHERE NOT EXISTS (
-             SELECT 1 FROM ai_client_grants g
-             WHERE g.client_id = c.client_id
-               AND g.revoked_at IS NULL
-               AND (
-                 g.access_expires_at > ?
-                 OR (g.refresh_expires_at IS NOT NULL AND g.refresh_expires_at > ?)
-               )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ai_oauth_auth_codes a
-             WHERE a.client_id = c.client_id
-               AND a.consumed_at IS NULL
-               AND a.expires_at > ?
-           )
-           ORDER BY c.last_used_at ASC, c.created_at ASC
-           LIMIT ?
-         )`,
-      )
-      .bind(nowIso, nowIso, nowIso, excess)
-      .run();
-    currentCount -= evictedIdle.meta.changes ?? 0;
-    if (currentCount >= maxClients) {
-      return { ok: false, code: "client_capacity_exceeded" };
-    }
+  const hasCapacity = await ensureOAuthClientCapacity(db, "dcr", maxClients, nowIso);
+  if (!hasCapacity) {
+    return { ok: false, code: "client_capacity_exceeded" };
   }
 
   const clientId = `pqai_${generateOpaqueToken(16)}`;
@@ -407,12 +489,166 @@ export async function getDcrClient(
   db: D1LikeDatabase,
   clientId: string,
 ): Promise<DcrClientRecord | null> {
-  if (!clientId || clientId.length > 128) return null;
+  if (!clientId || clientId.length > MAX_CIMD_URL_LENGTH) return null;
   const row = await db
     .prepare("SELECT * FROM ai_oauth_clients WHERE client_id = ?")
     .bind(clientId)
     .first<DcrClientRow>();
   return row ? mapDcrClientRow(row) : null;
+}
+
+const MAX_CIMD_URI_CACHE_ENTRIES = 500;
+const cimdClientUriCache = new Map<string, string | null>();
+
+function rememberCimdClientUri(clientId: string, clientUri: string | null): void {
+  if (cimdClientUriCache.has(clientId)) {
+    cimdClientUriCache.delete(clientId);
+  }
+  cimdClientUriCache.set(clientId, clientUri);
+  if (cimdClientUriCache.size > MAX_CIMD_URI_CACHE_ENTRIES) {
+    const oldestKey = cimdClientUriCache.keys().next().value;
+    if (oldestKey !== undefined) cimdClientUriCache.delete(oldestKey);
+  }
+}
+
+export async function upsertCimdClient(
+  db: D1LikeDatabase,
+  metadata: CimdClientMetadata,
+  opts?: {
+    maxClients?: number | undefined;
+    now?: Date | undefined;
+  },
+): Promise<
+  | { ok: true; client: DcrClientRecord }
+  | { ok: false; code: "client_capacity_exceeded" }
+> {
+  const maxClients = Math.max(1, opts?.maxClients ?? DEFAULT_MAX_DCR_CLIENTS);
+  const nowIso = (opts?.now ?? new Date()).toISOString();
+
+  const existing = await getDcrClient(db, metadata.clientId);
+  if (!existing) {
+    const hasCapacity = await ensureOAuthClientCapacity(db, "cimd", maxClients, nowIso);
+    if (!hasCapacity) {
+      return { ok: false, code: "client_capacity_exceeded" };
+    }
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO ai_oauth_clients
+         (client_id, client_name, ai_client_id, redirect_uris, allowed_scopes, token_endpoint_auth_method, created_at, last_used_at)
+       VALUES (?, ?, NULL, ?, ?, 'none', ?, ?)
+       ON CONFLICT(client_id) DO UPDATE SET
+         client_name = excluded.client_name,
+         redirect_uris = excluded.redirect_uris,
+         allowed_scopes = excluded.allowed_scopes,
+         created_at = excluded.created_at,
+         last_used_at = excluded.last_used_at`,
+    )
+    .bind(
+      metadata.clientId,
+      metadata.clientName,
+      JSON.stringify(metadata.redirectUris),
+      JSON.stringify(metadata.allowedScopes),
+      nowIso,
+      nowIso,
+    )
+    .run();
+
+  rememberCimdClientUri(metadata.clientId, metadata.clientUri);
+
+  return {
+    ok: true,
+    client: {
+      clientId: metadata.clientId,
+      clientName: metadata.clientName,
+      aiClientId: existing?.aiClientId ?? null,
+      redirectUris: [...metadata.redirectUris],
+      allowedScopes: [...metadata.allowedScopes],
+      tokenEndpointAuthMethod: "none",
+      createdAt: nowIso,
+      lastUsedAt: nowIso,
+    },
+  };
+}
+
+export async function resolveOAuthClient(
+  db: D1LikeDatabase,
+  clientId: string,
+  opts?: {
+    allowedScopes?: readonly string[] | undefined;
+    maxClients?: number | undefined;
+    cacheTtlSeconds?: number | undefined;
+    fetchFn?: typeof fetch | undefined;
+    userAgent?: string | undefined;
+    now?: Date | undefined;
+  },
+): Promise<
+  | {
+      ok: true;
+      client: DcrClientRecord;
+      isCimd: boolean;
+      clientHost: string | null;
+      clientUri: string | null;
+    }
+  | {
+      ok: false;
+      code:
+        | "invalid_client"
+        | "invalid_client_metadata"
+        | "cimd_fetch_failed"
+        | "client_capacity_exceeded";
+    }
+> {
+  if (!clientId || clientId.length > MAX_CIMD_URL_LENGTH) {
+    return { ok: false, code: "invalid_client" };
+  }
+
+  if (!isCimdClientId(clientId)) {
+    const dcr = await getDcrClient(db, clientId);
+    if (!dcr) return { ok: false, code: "invalid_client" };
+    return { ok: true, client: dcr, isCimd: false, clientHost: null, clientUri: null };
+  }
+
+  const parsed = new URL(clientId);
+  const clientHost = parsed.hostname.toLowerCase();
+  const now = opts?.now ?? new Date();
+  const cacheTtlMs = (opts?.cacheTtlSeconds ?? DEFAULT_CIMD_CACHE_TTL_SECONDS) * 1000;
+
+  const existing = await getDcrClient(db, clientId);
+  if (existing) {
+    const ageMs = now.getTime() - Date.parse(existing.createdAt);
+    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < cacheTtlMs) {
+      return {
+        ok: true,
+        client: existing,
+        isCimd: true,
+        clientHost,
+        clientUri: cimdClientUriCache.get(clientId) ?? null,
+      };
+    }
+  }
+
+  const fetched = await fetchCimdClientMetadata(clientId, {
+    fetchFn: opts?.fetchFn,
+    allowedScopes: opts?.allowedScopes,
+    userAgent: opts?.userAgent,
+  });
+  if (!fetched.ok) return fetched;
+
+  const upserted = await upsertCimdClient(db, fetched.metadata, {
+    maxClients: opts?.maxClients,
+    now,
+  });
+  if (!upserted.ok) return upserted;
+
+  return {
+    ok: true,
+    client: upserted.client,
+    isCimd: true,
+    clientHost: fetched.metadata.clientHost,
+    clientUri: fetched.metadata.clientUri,
+  };
 }
 
 export async function createAuthorizationCode(
@@ -534,7 +770,13 @@ export async function exchangeAuthorizationCode(
     }
   | { ok: false; code: "invalid_grant" }
 > {
-  if (!input.code || input.code.length < 16 || input.code.length > 256 || !input.clientId) {
+  if (
+    !input.code ||
+    input.code.length < 16 ||
+    input.code.length > 256 ||
+    !input.clientId ||
+    input.clientId.length > MAX_CIMD_URL_LENGTH
+  ) {
     return { ok: false, code: "invalid_grant" };
   }
   const now = input.now ?? new Date();
@@ -558,8 +800,17 @@ export async function exchangeAuthorizationCode(
   if (row.redirect_uri !== input.redirectUri) {
     return { ok: false, code: "invalid_grant" };
   }
-  if (input.resource && row.resource && input.resource !== row.resource) {
-    return { ok: false, code: "invalid_grant" };
+  if (input.resource !== undefined && input.resource !== null && input.resource.trim() !== "") {
+    const normalizedInput = normalizeResourceUrl(input.resource);
+    if (!normalizedInput) {
+      return { ok: false, code: "invalid_grant" };
+    }
+    if (row.resource) {
+      const normalizedStored = normalizeResourceUrl(row.resource);
+      if (!normalizedStored || normalizedInput !== normalizedStored) {
+        return { ok: false, code: "invalid_grant" };
+      }
+    }
   }
   const pkceOk = await verifyPkceS256(input.codeVerifier, row.code_challenge);
   if (!pkceOk) {
@@ -583,16 +834,17 @@ export async function exchangeAuthorizationCode(
     db
       .prepare(
         `INSERT INTO ai_client_grants
-           (id, member_id, client_id, ai_client_id, label, link_method, scopes, resource,
+           (id, member_id, client_id, ai_client_id, label, link_method, scopes, refresh_scopes, resource,
             access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at,
             created_at, updated_at, last_used_at)
-         VALUES (?, ?, ?, ?, NULL, 'oauth21_dcr', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, NULL, 'oauth21_dcr', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         grantId,
         row.member_id,
         row.client_id,
         row.ai_client_id,
+        row.scopes,
         row.scopes,
         row.resource,
         accessHash,
@@ -669,10 +921,10 @@ export async function refreshAiClientGrant(
     return { ok: false, code: "invalid_grant" };
   }
 
-  const grantedScopes = parseJsonStringArray(existing.scopes);
-  let nextScopes = grantedScopes;
+  const approvedScopes = parseJsonStringArray(existing.refresh_scopes ?? existing.scopes);
+  let nextScopes = approvedScopes;
   if (input.scopes && input.scopes.length > 0) {
-    const narrowed = validateRequestedScopes(input.scopes, grantedScopes);
+    const narrowed = validateRequestedScopes(input.scopes, approvedScopes);
     if (!narrowed.ok) {
       return { ok: false, code: "invalid_scope" };
     }
@@ -699,6 +951,7 @@ export async function refreshAiClientGrant(
            access_expires_at = ?,
            refresh_expires_at = ?,
            scopes = ?,
+           refresh_scopes = COALESCE(refresh_scopes, ?),
            updated_at = ?,
            last_used_at = ?
        WHERE id = ? AND refresh_token_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?
@@ -710,6 +963,7 @@ export async function refreshAiClientGrant(
       accessExpiresAt,
       refreshExpiresAt,
       JSON.stringify(nextScopes),
+      JSON.stringify(approvedScopes),
       nowIso,
       nowIso,
       existing.id,
@@ -903,16 +1157,17 @@ export async function redeemPairingCode(
   await db
     .prepare(
       `INSERT INTO ai_client_grants
-         (id, member_id, client_id, ai_client_id, label, link_method, scopes, resource,
+         (id, member_id, client_id, ai_client_id, label, link_method, scopes, refresh_scopes, resource,
           access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at,
           created_at, updated_at, last_used_at)
-       VALUES (?, ?, NULL, ?, ?, 'pairing_code', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, NULL, ?, ?, 'pairing_code', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       grantId,
       row.member_id,
       row.ai_client_id,
       label,
+      row.scopes,
       row.scopes,
       row.resource,
       accessHash,
@@ -984,7 +1239,11 @@ export async function verifyAiConnectorAccessToken(
     return { ok: false, code: "invalid_token" };
   }
 
-  if (opts?.expectedResource && row.resource && row.resource !== opts.expectedResource) {
+  if (
+    opts?.expectedResource &&
+    row.resource &&
+    !resourceMatches(row.resource, opts.expectedResource)
+  ) {
     return { ok: false, code: "invalid_token" };
   }
 
@@ -1077,13 +1336,15 @@ export async function revokeMemberAiGrant(
   }
   const canonical = resolveAiClientId(selector.aiClientId);
   if (!canonical) return 0;
+  const familyIds = [canonical, ...AI_CLIENTS[canonical].aliases];
+  const placeholders = familyIds.map(() => "?").join(", ");
   const res = await db
     .prepare(
       `UPDATE ai_client_grants
        SET revoked_at = ?, updated_at = ?
-       WHERE member_id = ? AND ai_client_id = ? AND revoked_at IS NULL`,
+       WHERE member_id = ? AND ai_client_id IN (${placeholders}) AND revoked_at IS NULL`,
     )
-    .bind(nowIso, nowIso, memberId, canonical)
+    .bind(nowIso, nowIso, memberId, ...familyIds)
     .run();
   return res.meta.changes ?? 0;
 }

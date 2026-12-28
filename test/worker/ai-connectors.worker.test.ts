@@ -721,4 +721,699 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
       "g-refresh-live",
     ]);
   });
+
+  it("preserves original approved refresh_scopes across downscoped refreshes (#19)", async () => {
+    const handlers = createAiConnectorHandlers({ issuer: ORIGIN, resource: RESOURCE });
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const sessionCookie = await createSignedInMember("refresh-scopes@example.org", d1Env);
+
+    const reg = (await (
+      await handlers.handleRegister(
+        postJson("/api/ai-oauth/register", {
+          client_name: "Scope Rotation Client",
+          redirect_uris: ["http://127.0.0.1/callback"],
+          scope: "mcp:read mcp:tools",
+        }),
+        d1Env,
+      )
+    ).json()) as { client_id: string };
+    const pkce = await createPkce();
+    const auth = (await (
+      await handlers.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: reg.client_id,
+            redirect_uri: "http://127.0.0.1:41111/callback",
+            code_challenge: pkce.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read mcp:tools",
+            resource: RESOURCE,
+          },
+          sessionCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+    const initial = (await (
+      await handlers.handleToken(
+        postJson("/api/ai-oauth/token", {
+          grant_type: "authorization_code",
+          code: auth.code,
+          client_id: reg.client_id,
+          redirect_uri: "http://127.0.0.1:41111/callback",
+          code_verifier: pkce.codeVerifier,
+        }),
+        d1Env,
+      )
+    ).json()) as { access_token: string; refresh_token: string; grant_id: string; scope: string };
+    expect(initial.scope).toBe("mcp:read mcp:tools");
+
+    // Narrow access token scope to mcp:read.
+    const narrowRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "refresh_token",
+        refresh_token: initial.refresh_token,
+        client_id: reg.client_id,
+        scope: "mcp:read",
+      }),
+      d1Env,
+    );
+    expect(narrowRes.status).toBe(200);
+    const narrow = (await narrowRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      scope: string;
+    };
+    expect(narrow.scope).toBe("mcp:read");
+
+    // Narrowed access token can read, but cannot invoke mcp:tools.
+    const allowedRead = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${narrow.access_token}` } }),
+      d1Env,
+      { requiredScopes: ["mcp:read"] },
+    );
+    expect(allowedRead.ok).toBe(true);
+
+    const deniedTools = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${narrow.access_token}` } }),
+      d1Env,
+      { requiredScopes: ["mcp:tools"] },
+    );
+    expect(deniedTools.ok).toBe(false);
+    if (!deniedTools.ok) expect(deniedTools.response.status).toBe(403);
+
+    // Subsequent refresh requesting original mcp:tools succeeds again (RFC 6749 §6).
+    const restoredRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "refresh_token",
+        refresh_token: narrow.refresh_token,
+        client_id: reg.client_id,
+        scope: "mcp:read mcp:tools",
+      }),
+      d1Env,
+    );
+    expect(restoredRes.status).toBe(200);
+    const restored = (await restoredRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      scope: string;
+    };
+    expect(restored.scope).toBe("mcp:read mcp:tools");
+    const allowedTools = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${restored.access_token}` } }),
+      d1Env,
+      { requiredScopes: ["mcp:tools"] },
+    );
+    expect(allowedTools.ok).toBe(true);
+
+    // Escalation beyond originally approved refresh_scopes is still rejected.
+    const escalated = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "refresh_token",
+        refresh_token: restored.refresh_token,
+        client_id: reg.client_id,
+        scope: "mcp:write",
+      }),
+      d1Env,
+    );
+    expect(escalated.status).toBe(400);
+
+    // Legacy row with refresh_scopes IS NULL backfills atomically via COALESCE(refresh_scopes, ?).
+    await env.DB.prepare("UPDATE ai_client_grants SET refresh_scopes = NULL WHERE id = ?")
+      .bind(initial.grant_id)
+      .run();
+    const legacyNarrowRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "refresh_token",
+        refresh_token: restored.refresh_token,
+        client_id: reg.client_id,
+        scope: "mcp:read",
+      }),
+      d1Env,
+    );
+    expect(legacyNarrowRes.status).toBe(200);
+    const legacyNarrow = (await legacyNarrowRes.json()) as { refresh_token: string };
+    const backfilled = await env.DB.prepare(
+      "SELECT scopes, refresh_scopes FROM ai_client_grants WHERE id = ?",
+    )
+      .bind(initial.grant_id)
+      .first<{ scopes: string; refresh_scopes: string | null }>();
+    expect(JSON.parse(backfilled!.scopes)).toEqual(["mcp:read"]);
+    expect(JSON.parse(backfilled!.refresh_scopes!)).toEqual(["mcp:read", "mcp:tools"]);
+
+    const legacyRestoreRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "refresh_token",
+        refresh_token: legacyNarrow.refresh_token,
+        client_id: reg.client_id,
+      }),
+      d1Env,
+    );
+    expect(legacyRestoreRes.status).toBe(200);
+    expect(((await legacyRestoreRes.json()) as { scope: string }).scope).toBe("mcp:read mcp:tools");
+  });
+
+  it("normalizes equivalent HTTP(S) resource URLs on exchange, pairing, and MCP verification (#20)", async () => {
+    const handlers = createAiConnectorHandlers({ issuer: ORIGIN, resource: RESOURCE });
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const sessionCookie = await createSignedInMember("resource-norm@example.org", d1Env);
+
+    const reg = (await (
+      await handlers.handleRegister(
+        postJson("/api/ai-oauth/register", {
+          client_name: "Resource Norm Client",
+          redirect_uris: ["http://127.0.0.1/callback"],
+          scope: "mcp:read",
+        }),
+        d1Env,
+      )
+    ).json()) as { client_id: string };
+
+    // Authorize with uppercase host + explicit default :443 port
+    const pkce = await createPkce();
+    const auth = (await (
+      await handlers.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: reg.client_id,
+            redirect_uri: "http://127.0.0.1:42222/callback",
+            code_challenge: pkce.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read",
+            resource: "HTTPS://AUTH.EXAMPLE.ORG:443/mcp",
+          },
+          sessionCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+
+    // Token exchange with canonical resource URL succeeds
+    const tokRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code: auth.code,
+        client_id: reg.client_id,
+        redirect_uri: "http://127.0.0.1:42222/callback",
+        code_verifier: pkce.codeVerifier,
+        resource: RESOURCE,
+      }),
+      d1Env,
+    );
+    expect(tokRes.status).toBe(200);
+    const tok = (await tokRes.json()) as { access_token: string; grant_id: string };
+
+    const stored = await env.DB.prepare("SELECT resource FROM ai_client_grants WHERE id = ?")
+      .bind(tok.grant_id)
+      .first<{ resource: string }>();
+    expect(stored?.resource).toBe(RESOURCE);
+
+    // Distinct path is still rejected on code exchange
+    const pkceDiff = await createPkce();
+    const authDiff = (await (
+      await handlers.handleAuthorize(
+        postJson(
+          "/api/ai-oauth/authorize",
+          {
+            client_id: reg.client_id,
+            redirect_uri: "http://127.0.0.1:42222/callback",
+            code_challenge: pkceDiff.codeChallenge,
+            code_challenge_method: "S256",
+            scope: "mcp:read",
+            resource: RESOURCE,
+          },
+          sessionCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { code: string };
+    const badPathTok = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code: authDiff.code,
+        client_id: reg.client_id,
+        redirect_uri: "http://127.0.0.1:42222/callback",
+        code_verifier: pkceDiff.codeVerifier,
+        resource: "https://auth.example.org/other",
+      }),
+      d1Env,
+    );
+    expect(badPathTok.status).toBe(400);
+
+    // Pairing code with :443 default port normalizes and passes authorizeMcpRequest
+    const pairCreate = (await (
+      await handlers.handleCreatePairingCode(
+        postJson(
+          "/api/ai-oauth/pairing/create",
+          {
+            ai_client_id: "goose",
+            scope: "mcp:read",
+            resource: "https://AUTH.EXAMPLE.ORG:443/mcp",
+          },
+          sessionCookie,
+        ),
+        d1Env,
+      )
+    ).json()) as { pairing_code: string };
+    const pairRedeem = (await (
+      await handlers.handleRedeemPairingCode(
+        postJson("/api/ai-oauth/pairing/redeem", {
+          pairing_code: pairCreate.pairing_code,
+          ai_client_id: "goose",
+        }),
+        d1Env,
+      )
+    ).json()) as { access_token: string; grant_id: string };
+    const mcpOk = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${pairRedeem.access_token}` } }),
+      d1Env,
+    );
+    expect(mcpOk.ok).toBe(true);
+
+    // Simulate legacy unnormalized row in D1 -> MCP verification matches :443 equivalent
+    await env.DB.prepare("UPDATE ai_client_grants SET resource = ? WHERE id = ?")
+      .bind("https://AUTH.EXAMPLE.ORG:443/mcp", pairRedeem.grant_id)
+      .run();
+    const legacyOk = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${pairRedeem.access_token}` } }),
+      d1Env,
+    );
+    expect(legacyOk.ok).toBe(true);
+
+    // Different resource path on server rejects token
+    const otherHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: "https://auth.example.org/other",
+    });
+    const mcpDenied = await otherHandlers.authorizeMcpRequest(
+      new Request("https://auth.example.org/other", {
+        headers: { Authorization: `Bearer ${tok.access_token}` },
+      }),
+      d1Env,
+    );
+    expect(mcpDenied.ok).toBe(false);
+    if (!mcpDenied.ok) expect(mcpDenied.response.status).toBe(401);
+  });
+
+  it("supports browser GET /authorize, login redirect, CIMD, consent modes, and 302 loopback callback (PQ-15)", async () => {
+    const cimdClientId = "https://demo-mcp.example/oauth/client-metadata.json";
+    const cimdFetch: typeof fetch = async (input) => {
+      if (String(input) !== cimdClientId) return new Response(null, { status: 404 });
+      return new Response(
+        JSON.stringify({
+          client_id: cimdClientId,
+          client_name: 'Demo <MCP> & "Friends"',
+          client_uri: "https://demo-mcp.example",
+          redirect_uris: ["http://127.0.0.1/callback"],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          scope: "mcp:read mcp:tools",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const handlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      cimdFetch,
+    });
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const sessionCookie = await createSignedInMember("browser-ai@example.org", d1Env);
+    const pkce = await createPkce();
+    const callbackUri = "http://127.0.0.1:43210/callback";
+
+    // Invalid client_id or redirect_uri returns inline 400 with zero redirect
+    const badClientGet = await handlers.handleAuthorizeGet(
+      new Request(
+        `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=missing&redirect_uri=${encodeURIComponent(callbackUri)}`,
+        { headers: { Accept: "text/html" } },
+      ),
+      d1Env,
+    );
+    expect(badClientGet.status).toBe(400);
+    expect(badClientGet.headers.get("Location")).toBeNull();
+    expect(badClientGet.headers.get("Content-Type")).toContain("text/html");
+    expect(badClientGet.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+
+    const badRedirectGet = await handlers.handleAuthorizeGet(
+      new Request(
+        `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&scope=mcp:read`,
+        { headers: { Cookie: sessionCookie } },
+      ),
+      d1Env,
+    );
+    expect(badRedirectGet.status).toBe(400);
+    expect(badRedirectGet.headers.get("Location")).toBeNull();
+
+    // Unauthenticated GET /authorize redirects 302 to /login?next=...
+    const validParams = new URLSearchParams({
+      response_type: "code",
+      client_id: cimdClientId,
+      redirect_uri: callbackUri,
+      code_challenge: pkce.codeChallenge,
+      code_challenge_method: "S256",
+      scope: "mcp:read mcp:tools",
+      resource: "https://AUTH.EXAMPLE.ORG:443/mcp",
+      state: "st-browser-1",
+    });
+    const unauthGet = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${validParams.toString()}`),
+      d1Env,
+    );
+    expect(unauthGet.status).toBe(302);
+    const loginLoc = new URL(unauthGet.headers.get("Location")!, ORIGIN);
+    expect(loginLoc.pathname).toBe("/login");
+    expect(loginLoc.searchParams.get("next")).toContain("/api/ai-oauth/authorize?");
+
+    // Authenticated GET /authorize renders escaped, CSP-hardened consent form
+    const consentGet = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${validParams.toString()}`, {
+        headers: { Cookie: sessionCookie, Accept: "text/html" },
+      }),
+      d1Env,
+    );
+    expect(consentGet.status).toBe(200);
+    expect(consentGet.headers.get("Cache-Control")).toBe("no-store");
+    expect(consentGet.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(consentGet.headers.get("Referrer-Policy")).toBe("same-origin");
+    expect(consentGet.headers.get("Content-Security-Policy")).toContain(
+      "form-action 'self' http://127.0.0.1:43210",
+    );
+    const html = await consentGet.text();
+    expect(html).toContain("Demo &lt;MCP&gt; &amp; &quot;Friends&quot;");
+    expect(html).not.toContain("<MCP>");
+    expect(html).toContain('name="decision" value="approve"');
+    expect(html).toContain('name="decision" value="deny"');
+
+    // Cross-site form POST fails CSRF check
+    const csrfPost = await handlers.handleAuthorize(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://evil.example",
+          "Sec-Fetch-Site": "cross-site",
+          Cookie: sessionCookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(csrfPost.status).toBe(403);
+
+    // Deny redirects 302 with error=access_denied and state
+    const denyPost = await handlers.handleAuthorize(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "deny" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(denyPost.status).toBe(302);
+    const denyLoc = new URL(denyPost.headers.get("Location")!);
+    expect(denyLoc.origin + denyLoc.pathname).toBe(callbackUri);
+    expect(denyLoc.searchParams.get("error")).toBe("access_denied");
+    expect(denyLoc.searchParams.get("state")).toBe("st-browser-1");
+
+    // Approve form POST redirects 302 with code + state -> /token -> /mcp authorized
+    const approvePost = await handlers.handleAuthorize(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(approvePost.status).toBe(302);
+    expect(approvePost.headers.get("Referrer-Policy")).toBe("no-referrer");
+    const cbUrl = new URL(approvePost.headers.get("Location")!);
+    expect(cbUrl.origin + cbUrl.pathname).toBe(callbackUri);
+    expect(cbUrl.searchParams.get("state")).toBe("st-browser-1");
+    const code = cbUrl.searchParams.get("code")!;
+    expect(code.length).toBeGreaterThan(16);
+
+    const tokRes = await handlers.handleToken(
+      new Request(`${ORIGIN}/api/ai-oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: cimdClientId,
+          redirect_uri: callbackUri,
+          code_verifier: pkce.codeVerifier,
+          resource: RESOURCE,
+        }).toString(),
+      }),
+      d1Env,
+    );
+    expect(tokRes.status).toBe(200);
+    const tokens = (await tokRes.json()) as { access_token: string };
+    const mcpAuth = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${tokens.access_token}` } }),
+      d1Env,
+      { requiredScopes: ["mcp:read", "mcp:tools"] },
+    );
+    expect(mcpAuth.ok).toBe(true);
+
+    // Malformed state is never echoed on error redirect
+    const badStateGet = await handlers.handleAuthorizeGet(
+      new Request(
+        `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent(callbackUri)}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&state=${encodeURIComponent("bad\nstate")}`,
+        { headers: { Cookie: sessionCookie } },
+      ),
+      d1Env,
+    );
+    expect(badStateGet.status).toBe(302);
+    const badStateLoc = new URL(badStateGet.headers.get("Location")!);
+    expect(badStateLoc.searchParams.get("error")).toBe("invalid_request");
+    expect(badStateLoc.searchParams.get("state")).toBeNull();
+
+    // Custom renderConsent and consentPath modes
+    const customRenderHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      cimdFetch,
+      renderConsent: (ctx) =>
+        new Response(JSON.stringify({ custom: true, clientId: ctx.client.clientId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    const customRes = await customRenderHandlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${validParams.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(customRes.status).toBe(200);
+    expect(customRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await customRes.json()).toEqual({ custom: true, clientId: cimdClientId });
+
+    const redirectConsentHandlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      cimdFetch,
+      consentPath: "/oauth/consent",
+    });
+    const redirConsentRes = await redirectConsentHandlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${validParams.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(redirConsentRes.status).toBe(302);
+    const consentLoc = new URL(redirConsentRes.headers.get("Location")!, ORIGIN);
+    expect(consentLoc.pathname).toBe("/oauth/consent");
+    expect(consentLoc.searchParams.get("client_id")).toBe(cimdClientId);
+
+    // Alias-family grant revocation revokes legacy alias rows too
+    await env.DB.prepare(
+      `INSERT INTO ai_client_grants
+         (id, member_id, ai_client_id, link_method, scopes, refresh_scopes, access_token_hash, access_expires_at, created_at, updated_at)
+       SELECT 'g-alias-1', id, 'gemini-cli', 'pairing_code', '["mcp:read"]', '["mcp:read"]', 'at-alias-1', '2030-01-01T00:00:00Z', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z'
+       FROM community_members WHERE email = 'browser-ai@example.org'`,
+    ).run();
+    const aliasRevoke = await handlers.handleRevokeGrant(
+      postJson("/api/ai-oauth/grants/revoke", { ai_client_id: "antigravity" }, sessionCookie),
+      d1Env,
+    );
+    expect(await aliasRevoke.json()).toEqual({ ok: true, revoked: 1 });
+  });
+
+  it("authorizes approved MCP subpath grants directionally and caches CIMD clientUri safely", async () => {
+    const cimdClientId = "https://cached-mcp.example/oauth/client-metadata.json";
+    let cimdFetchCount = 0;
+    const cimdFetch: typeof fetch = async (input) => {
+      cimdFetchCount += 1;
+      if (String(input) !== cimdClientId) return new Response(null, { status: 404 });
+      return new Response(
+        JSON.stringify({
+          client_id: cimdClientId,
+          client_name: "Cached MCP App",
+          client_uri: "https://cached-mcp.example/",
+          redirect_uris: ["http://127.0.0.1/callback"],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          scope: "mcp:read mcp:tools",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const observedClientUris: Array<string | null> = [];
+    const handlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      cimdFetch,
+      renderConsent: (ctx) => {
+        observedClientUris.push(ctx.clientUri);
+        return new Response(JSON.stringify({ clientUri: ctx.clientUri }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const sessionCookie = await createSignedInMember("subpath-cimd@example.org", d1Env);
+    const pkce = await createPkce();
+    const callbackUri = "http://127.0.0.1:44444/callback";
+    const subpathResource = `${RESOURCE}/alpha`;
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: cimdClientId,
+      redirect_uri: callbackUri,
+      code_challenge: pkce.codeChallenge,
+      code_challenge_method: "S256",
+      scope: "mcp:read",
+      resource: subpathResource,
+      state: "sub-1",
+    });
+
+    // Unauthenticated GET /authorize redirects to /login with ZERO outbound CIMD fetches.
+    const unauth = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`),
+      d1Env,
+    );
+    expect(unauth.status).toBe(302);
+    expect(unauth.headers.get("Location")).toContain("/login?next=");
+    expect(cimdFetchCount).toBe(0);
+
+    // Cold authenticated GET fetches CIMD once and passes clientUri.
+    const cold = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(cold.status).toBe(200);
+    expect(cimdFetchCount).toBe(1);
+
+    // Warm authenticated GET hits D1 cache (no second fetch) and preserves clientUri.
+    const warm = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(warm.status).toBe(200);
+    expect(cimdFetchCount).toBe(1);
+    expect(observedClientUris).toEqual([
+      "https://cached-mcp.example/",
+      "https://cached-mcp.example/",
+    ]);
+
+    // Authenticated GET with unregistered redirect_uri returns inline 400 with zero redirect.
+    const badRedir = await handlers.handleAuthorizeGet(
+      new Request(
+        `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256`,
+        { headers: { Cookie: sessionCookie } },
+      ),
+      d1Env,
+    );
+    expect(badRedir.status).toBe(400);
+    expect(badRedir.headers.get("Location")).toBeNull();
+
+    // Approve subpath grant -> token exchange -> authorizeMcpRequest directional checks.
+    const approve = await handlers.handleAuthorize(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(params), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(approve.status).toBe(302);
+    const code = new URL(approve.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code,
+        client_id: cimdClientId,
+        redirect_uri: callbackUri,
+        code_verifier: pkce.codeVerifier,
+        resource: subpathResource,
+      }),
+      d1Env,
+    );
+    expect(tokRes.status).toBe(200);
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+
+    // Exact approved subpath (with and without query) succeeds.
+    expect(
+      (
+        await handlers.authorizeMcpRequest(
+          new Request(subpathResource, { headers: { Authorization: `Bearer ${access_token}` } }),
+          d1Env,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await handlers.authorizeMcpRequest(
+          new Request(`${subpathResource}?session=1`, {
+            headers: { Authorization: `Bearer ${access_token}` },
+          }),
+          d1Env,
+        )
+      ).ok,
+    ).toBe(true);
+
+    // Parent /mcp and sibling /mcp/beta are rejected with 401.
+    const parentDenied = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${access_token}` } }),
+      d1Env,
+    );
+    expect(parentDenied.ok).toBe(false);
+    if (!parentDenied.ok) expect(parentDenied.response.status).toBe(401);
+
+    const siblingDenied = await handlers.authorizeMcpRequest(
+      new Request(`${RESOURCE}/beta`, { headers: { Authorization: `Bearer ${access_token}` } }),
+      d1Env,
+    );
+    expect(siblingDenied.ok).toBe(false);
+    if (!siblingDenied.ok) expect(siblingDenied.response.status).toBe(401);
+  });
 });

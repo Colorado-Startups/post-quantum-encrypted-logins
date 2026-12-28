@@ -6,7 +6,11 @@
  * Zero runtime dependencies and zero `node:*` imports.
  */
 
-import { AI_CONNECTOR_SCHEMA_STATEMENTS } from "../ai-connectors/store.js";
+import {
+  AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS,
+  AI_CONNECTOR_SCHEMA_STATEMENTS,
+  AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS,
+} from "../ai-connectors/store.js";
 import { CORE_D1_AUTH_SCHEMA_STATEMENTS } from "../cloudflare-d1/schema.js";
 import { FEDERATION_SCHEMA_STATEMENTS } from "../federation/oidc.js";
 import { MFA_SCHEMA_STATEMENTS } from "../webauthn/store.js";
@@ -21,7 +25,7 @@ export interface AuthMigration {
 
 /**
  * Ordered migrations matching `migrations/0001_core_auth.sql` through
- * `migrations/0004_federation.sql`.
+ * `migrations/0005_ai_grant_refresh_scopes.sql`.
  */
 export const AUTH_MIGRATIONS: readonly AuthMigration[] = [
   {
@@ -34,11 +38,15 @@ export const AUTH_MIGRATIONS: readonly AuthMigration[] = [
   },
   {
     id: "0003_ai_connectors",
-    statements: AI_CONNECTOR_SCHEMA_STATEMENTS,
+    statements: AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS,
   },
   {
     id: "0004_federation",
     statements: FEDERATION_SCHEMA_STATEMENTS,
+  },
+  {
+    id: "0005_ai_grant_refresh_scopes",
+    statements: AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -47,7 +55,9 @@ export const ALL_AUTH_SCHEMA_STATEMENTS: readonly string[] = AUTH_MIGRATIONS.fla
 );
 
 export {
+  AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS,
   AI_CONNECTOR_SCHEMA_STATEMENTS,
+  AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS,
   CORE_D1_AUTH_SCHEMA_STATEMENTS,
   FEDERATION_SCHEMA_STATEMENTS,
   MFA_SCHEMA_STATEMENTS,
