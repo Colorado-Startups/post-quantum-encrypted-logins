@@ -1,7 +1,7 @@
 /**
  * Ready-to-mount Cloudflare Worker HTTP handlers for OAuth 2.1 PKCE/DCR
  * (RFC 7591 / RFC 8414 / RFC 9728 PRM), 1-time pairing-code linking across
- * all 20 AI apps, per-app 1-click revocation, and split-auth `/mcp` guards.
+ * all 23 AI apps, per-app 1-click revocation, and split-auth `/mcp` guards.
  */
 
 import {

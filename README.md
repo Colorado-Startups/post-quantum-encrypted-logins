@@ -8,7 +8,7 @@ flowchart TB
   E -->|"Layer 2: ML-DSA-65 (FIPS 204) v2 tokens<br/>with v1 HMAC-SHA256 dual-verify"| S["Session & Federation Assertions"]
   E -->|"Layer 3: ML-KEM-768 (FIPS 203) + HKDF-SHA-256 + AES-256-GCM"| D[("Cloudflare D1 Auth Tables")]
   E -->|"Layer 4: WebAuthn L3 ML-DSA (-49/-48/-50) & TOTP"| M["Passkeys & MFA"]
-  E -->|"Layer 5: 15 OAuth/OIDC IdPs + 20 AI MCP connectors"| O["External Identity & AI Clients"]
+  E -->|"Layer 5: 15 OAuth/OIDC IdPs + 23 AI MCP connectors"| O["External Identity & AI Clients"]
   N["crates/pq-auth-native (Mac / Win / Linux / iOS)"] -->|"RFC 8252 loopback PKCE + OS Keychain"| E
   D -. "strict isolation (no shared tables, host-only cookies)" .- T[("Isolated Tenant / Founders Guild")]
 ```
@@ -23,7 +23,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-2 | `packages/core/pq-crypto.ts` | Done ([#3](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/3)) | `ML-DSA-65` signing (`v2` + `v1` dual-verify), `ML-KEM-768` + `AES-256-GCM` envelope encryption, `X25519MLKEM768` edge TLS check |
 | PQ-3 | `packages/cloudflare-d1/` | Done ([#5](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/5)) | Join, magic-link, PBKDF2-SHA256 (`100,000` iter) + pepper password auth, host-only cookies, CSRF, rate limiting, append-only suppression ledger |
 | PQ-4 | `packages/webauthn/`, `packages/totp/` | Done ([#6](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/6)) | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback), `ML-KEM-768` encrypted TOTP MFA & recovery codes (verified via Chrome DevTools virtual authenticator) |
-| PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 20 AI apps |
+| PQ-5 | `packages/oauth/`, `packages/ai-connectors/` | Done ([#8](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/8)) | Zero-dep WebCrypto OAuth 2.0/OIDC (15 providers) & OAuth 2.1 PKCE/DCR / pairing-code linking for 23 AI apps |
 | PQ-6 | `packages/federation/` | Done ([#11](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/11)) | Cross-origin `ML-DSA-65` verified-member assertions (`v2` + `v1` dual-verify, `kid` rotation) & optional minimal OIDC federation |
 | PQ-7 | `crates/pq-auth-native/` | Done ([#44](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/44)) | Pure-Rust auth core: `ML-DSA-65` `v2` & OIDC verifier, PKCE `S256` (`Zeroizing<String>`), RFC 8252 `127.0.0.1` loopback server, and cross-language TS/Rust test vectors |
 | PQ-8 | `packages/cloudflare-do/` | Done ([#45](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/45)) | Cloudflare Durable Object SQLite (`SqlStorage`) adapter with full D1 parity, ordered migrations, and strict `founders_waitlist` isolation |
