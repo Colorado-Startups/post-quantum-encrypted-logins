@@ -231,6 +231,7 @@ npm run check:rust
 - [`examples/cloudflare-worker/README.md`](examples/cloudflare-worker/README.md) for the standalone Cloudflare Worker starter template
 - [`CHANGELOG.md`](CHANGELOG.md) for release history and versioning policy
 - [`AGENTS.md`](AGENTS.md) for contributor and coding-agent rules
+- [`docs/native-platforms.md`](docs/native-platforms.md) for macOS/iOS entitlements, Universal Links AASA, `ASWebAuthenticationSession` / `ASAuthorizationController`, and Windows Hello setup
 - [`docs/key-rotation.md`](docs/key-rotation.md) for key generation, dual-verify rotation, rollback, and edge diagnostics
 - [`THREAT-MODEL.md`](THREAT-MODEL.md) for trust boundaries, threats, and accepted risks
 - [`SECURITY.md`](SECURITY.md) for private vulnerability reporting and key hygiene

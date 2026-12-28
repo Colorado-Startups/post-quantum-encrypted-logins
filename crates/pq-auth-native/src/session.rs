@@ -16,6 +16,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::loopback::{LoopbackConfig, LoopbackError, LoopbackServer};
+use crate::passkey::{SystemBrowserAuth, SystemBrowserAuthOptions, SystemBrowserAuthRequest};
 use crate::pkce::{AuthorizationSession, AuthorizeUrlParams, PkceError, build_authorize_url};
 use crate::secret_store::{
     STORED_SESSION_SCHEMA_VERSION, SecretStore, SecretStoreError, StoredSession,
@@ -513,6 +514,55 @@ where
             client_id: &self.config.client_id,
             code: callback.code(),
             redirect_uri: &redirect_uri,
+            code_verifier: auth.code_verifier(),
+        })?;
+
+        let _op = self.op_lock.lock().map_err(|_| SessionError::PoisonedLock)?;
+        if self.session_generation.load(Ordering::SeqCst) != start_gen {
+            return Err(SessionError::LoginCancelled);
+        }
+        let now = self.clock.now_seconds()?;
+        let stored = self.verify_and_build_session(&response, None, Some(auth.nonce()), now)?;
+        self.store.store_session(&self.config.account_id, &stored)?;
+        Ok(SessionSummary::from_stored(&stored, now))
+    }
+
+    /// Runs interactive login using any [`SystemBrowserAuth`] implementation
+    /// (desktop loopback listener, iOS `ASWebAuthenticationSession`, or test
+    /// double), preserving generation-counter cancellation, PKCE `S256`,
+    /// `state`/`nonce` binding, `ML-DSA-65` verification, and `SecretStore`
+    /// persistence.
+    pub fn start_login_with_browser_auth<A: SystemBrowserAuth>(
+        &self,
+        browser_auth: &A,
+        options: SystemBrowserAuthOptions,
+    ) -> Result<SessionSummary, SessionError> {
+        let start_gen = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let auth = AuthorizationSession::generate()?;
+        let callback = browser_auth.authorize(&SystemBrowserAuthRequest {
+            authorization_endpoint: self.config.authorization_endpoint.clone(),
+            client_id: self.config.client_id.clone(),
+            scopes: self.config.scopes.clone(),
+            code_challenge: auth.code_challenge().to_owned(),
+            state: Zeroizing::new(auth.state().to_owned()),
+            nonce: Some(Zeroizing::new(auth.nonce().to_owned())),
+            allow_http_loopback: self.config.allow_http_loopback,
+            options,
+        })?;
+
+        if !auth.verify_state(callback.state()) {
+            return Err(SessionError::Loopback(LoopbackError::StateMismatch));
+        }
+        if self.session_generation.load(Ordering::SeqCst) != start_gen {
+            return Err(SessionError::LoginCancelled);
+        }
+
+        let response = self.transport.exchange_code(&TokenExchangeRequest {
+            token_endpoint: &self.config.token_endpoint,
+            client_id: &self.config.client_id,
+            code: callback.code(),
+            redirect_uri: callback.redirect_uri(),
             code_verifier: auth.code_verifier(),
         })?;
 
