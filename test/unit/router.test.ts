@@ -563,6 +563,24 @@ describe("PQ-12 unified router & lifecycle unit tests", () => {
         federation_auth_codes: 0,
       },
     });
+
+    // Introspection DB errors must propagate rather than silently skipping optional tables.
+    const failingDb: typeof db = {
+      prepare(query: string) {
+        if (query.includes("sqlite_master")) {
+          return {
+            bind() { return this; },
+            async first() { throw new Error("d1_unavailable"); },
+            async run() { throw new Error("d1_unavailable"); },
+            async all() { throw new Error("d1_unavailable"); },
+          };
+        }
+        return db.prepare(query);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    await expect(exportMemberData(failingDb, "any-id", { now })).rejects.toThrow("d1_unavailable");
+    await expect(pruneExpiredAuthRecords(failingDb, now)).rejects.toThrow("d1_unavailable");
   });
 
   it("prunes expired/consumed rows across all 6 tables while preserving active rows and suppressions", async () => {

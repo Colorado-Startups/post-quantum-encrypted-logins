@@ -311,7 +311,6 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
   // 1. Core D1 auth.
   if (coreOpts) {
     const merged: D1AuthHandlerOptions = {
-      routePrefix: defaultCorePrefix,
       ...(config.sessionCookieName !== undefined
         ? { sessionCookieName: config.sessionCookieName }
         : {}),
@@ -325,6 +324,7 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
         : {}),
       ...(config.now !== undefined ? { now: config.now } : {}),
       ...coreOpts,
+      routePrefix: defaultCorePrefix,
     };
     const core = createD1AuthHandlers(merged);
     handlers.coreAuth = core;
@@ -353,7 +353,6 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
       "accountLifecycle.routePrefix",
     );
     const merged: AccountLifecycleHandlerOptions = {
-      routePrefix: lifecyclePrefix,
       ...(config.sessionCookieName !== undefined
         ? { sessionCookieName: config.sessionCookieName }
         : {}),
@@ -375,6 +374,7 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
         : {}),
       ...(config.now !== undefined ? { now: config.now } : {}),
       ...lifecycleOpts,
+      routePrefix: lifecyclePrefix,
     };
     const lifecycle = createAccountLifecycleHandlers(merged);
     handlers.accountLifecycle = lifecycle;

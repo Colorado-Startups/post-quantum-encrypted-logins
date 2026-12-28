@@ -75,21 +75,17 @@ function parseJsonStringArray(raw: string | null | undefined): string[] {
  */
 async function getExistingLifecycleTables(db: D1LikeDatabase): Promise<Set<string>> {
   const tableSet = new Set<string>();
-  try {
-    const placeholders = LIFECYCLE_OPTIONAL_TABLES.map(() => "?").join(", ");
-    const res = await db
-      .prepare(
-        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
-      )
-      .bind(...LIFECYCLE_OPTIONAL_TABLES)
-      .all<{ name: string }>();
-    for (const row of res.results ?? []) {
-      if (typeof row?.name === "string") {
-        tableSet.add(row.name);
-      }
+  const placeholders = LIFECYCLE_OPTIONAL_TABLES.map(() => "?").join(", ");
+  const res = await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
+    )
+    .bind(...LIFECYCLE_OPTIONAL_TABLES)
+    .all<{ name: string }>();
+  for (const row of res.results ?? []) {
+    if (typeof row?.name === "string") {
+      tableSet.add(row.name);
     }
-  } catch {
-    return new Set<string>();
   }
   if (!tableSet.has("community_members")) {
     return new Set<string>();
