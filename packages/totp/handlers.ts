@@ -123,11 +123,15 @@ export function createTotpHandlers(options: TotpHandlerOptions) {
     if (blocked) return blocked;
 
     const now = getNow();
-    const member = await readSessionMember(env.DB, request, {
+    const stepUp = await requireStepUp(request, env, {
+      keyring: options.stepUpVerifyKeyring,
+      maxAgeSeconds: stepUpMaxAgeSeconds,
+      allowFreshSession: options.allowFreshSessionForStepUp ?? true,
+      sessionCookieName,
       now,
-      cookieName: sessionCookieName,
     });
-    if (!member) return jsonResponse({ error: "unauthorized" }, 401);
+    if (!stepUp.ok) return stepUp.response;
+    const member = stepUp.member;
 
     try {
       const enrolled = await enrollMemberTotp(env.DB, {

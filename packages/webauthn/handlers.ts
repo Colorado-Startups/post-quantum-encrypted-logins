@@ -76,6 +76,49 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isRegistrationResponseJson(value: unknown): value is RegistrationResponseJson {
+  if (!isPlainObject(value)) return false;
+  if (value["type"] !== "public-key" || !isNonEmptyString(value["id"])) return false;
+  if (value["rawId"] !== undefined && !isNonEmptyString(value["rawId"])) return false;
+  const nested = value["response"];
+  if (!isPlainObject(nested)) return false;
+  if (!isNonEmptyString(nested["clientDataJSON"]) || !isNonEmptyString(nested["attestationObject"])) {
+    return false;
+  }
+  const transports = nested["transports"];
+  if (
+    transports !== undefined &&
+    (!Array.isArray(transports) || !transports.every((t) => typeof t === "string"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isAuthenticationResponseJson(value: unknown): value is AuthenticationResponseJson {
+  if (!isPlainObject(value)) return false;
+  if (value["type"] !== "public-key" || !isNonEmptyString(value["id"])) return false;
+  if (value["rawId"] !== undefined && !isNonEmptyString(value["rawId"])) return false;
+  const nested = value["response"];
+  if (!isPlainObject(nested)) return false;
+  if (
+    !isNonEmptyString(nested["clientDataJSON"]) ||
+    !isNonEmptyString(nested["authenticatorData"]) ||
+    !isNonEmptyString(nested["signature"])
+  ) {
+    return false;
+  }
+  const userHandle = nested["userHandle"];
+  if (userHandle !== undefined && userHandle !== null && typeof userHandle !== "string") {
+    return false;
+  }
+  return true;
+}
+
 function parseCredentialId(raw: string | undefined, request: Request, prefix: string): string | null {
   let candidate: string;
   if (raw !== undefined) {
@@ -183,7 +226,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     const challenge = body.data["challenge"];
     const response = body.data["response"];
     const nickname = typeof body.data["nickname"] === "string" ? body.data["nickname"].slice(0, 64) : null;
-    if (typeof challenge !== "string" || !isPlainObject(response)) {
+    if (!isNonEmptyString(challenge) || !isRegistrationResponseJson(response)) {
       return jsonResponse({ error: "invalid" }, 400);
     }
 
@@ -204,7 +247,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     }
 
     const verified = await verifyRegistrationResponse({
-      response: response as unknown as RegistrationResponseJson,
+      response,
       expectedChallenge: challenge,
       expectedOrigin: challengeRow.expected_origin,
       expectedRpId: challengeRow.rp_id,
@@ -274,7 +317,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     if (!body.ok || !isPlainObject(body.data)) return jsonResponse({ error: "invalid" }, 400);
     const challenge = body.data["challenge"];
     const response = body.data["response"];
-    if (typeof challenge !== "string" || !isPlainObject(response)) {
+    if (!isNonEmptyString(challenge) || !isAuthenticationResponseJson(response)) {
       return jsonResponse({ error: "invalid" }, 400);
     }
 
@@ -295,11 +338,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       return jsonResponse({ error: "invalid_challenge" }, 400);
     }
 
-    const credId = response["id"];
-    if (typeof credId !== "string" || credId.length === 0) {
-      return jsonResponse({ error: "invalid" }, 400);
-    }
-    const passkey = await getPasskeyById(env.DB, credId);
+    const passkey = await getPasskeyById(env.DB, response.id);
     if (!passkey) return jsonResponse({ error: "invalid_credentials" }, 401);
     const requirePostQuantum =
       Boolean(options.requirePostQuantum) || challengeRow.require_post_quantum === 1;
@@ -308,7 +347,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     }
 
     const verified = await verifyAuthenticationResponse({
-      response: response as unknown as AuthenticationResponseJson,
+      response,
       expectedChallenge: challenge,
       expectedOrigin: challengeRow.expected_origin,
       expectedRpId: challengeRow.rp_id,

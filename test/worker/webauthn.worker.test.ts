@@ -594,4 +594,190 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
         .status,
     ).toBe(200);
   });
+
+  it("enforces rateLimitFailClosed and maxJsonBytes options (#13)", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const baseEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    await authHandlers.handleJoin(post("/api/auth/join", { email: "limits@example.org" }), baseEnv);
+    const sessionCookie = getCookie(
+      await authHandlers.handleVerify(post("/api/auth/verify", { token: sent[0]!.token }), baseEnv),
+      "cs_session",
+    );
+
+    const throwingLimiter = {
+      async limit() {
+        throw new Error("limiter unavailable");
+      },
+    };
+    const failClosedHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+      rateLimitFailClosed: true,
+    });
+    const failOpenHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+    });
+
+    const closedRegOpts = await failClosedHandlers.handleRegisterOptions(
+      post("/api/auth/passkey/register/options", {}, sessionCookie),
+      { ...baseEnv, AUTH_RATE_LIMIT: throwingLimiter },
+    );
+    expect(closedRegOpts.status).toBe(429);
+    expect(closedRegOpts.headers.get("Retry-After")).toBe("60");
+
+    const closedAuthOpts = await failClosedHandlers.handleAuthenticateOptions(
+      post("/api/auth/passkey/authenticate/options", {}),
+      { ...baseEnv, AUTH_RATE_LIMIT: throwingLimiter },
+    );
+    expect(closedAuthOpts.status).toBe(429);
+    expect(closedAuthOpts.headers.get("Retry-After")).toBe("60");
+
+    const openAuthOpts = await failOpenHandlers.handleAuthenticateOptions(
+      post("/api/auth/passkey/authenticate/options", {}),
+      { ...baseEnv, AUTH_RATE_LIMIT: throwingLimiter },
+    );
+    expect(openAuthOpts.status).toBe(200);
+
+    const cappedHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+      maxJsonBytes: 64,
+    });
+    const oversized = { challenge: "c".repeat(80), response: {} };
+    const cappedReg = await cappedHandlers.handleRegisterVerify(
+      post("/api/auth/passkey/register/verify", oversized, sessionCookie),
+      baseEnv,
+    );
+    expect(cappedReg.status).toBe(400);
+    expect(await cappedReg.json()).toEqual({ error: "invalid" });
+
+    const cappedAuth = await cappedHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", oversized),
+      baseEnv,
+    );
+    expect(cappedAuth.status).toBe(400);
+    expect(await cappedAuth.json()).toEqual({ error: "invalid" });
+  });
+
+  it("validates nested WebAuthn credential responses before consuming challenges (#21)", async () => {
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const passkeyHandlers = createWebAuthnHandlers({
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    await authHandlers.handleJoin(post("/api/auth/join", { email: "payload@example.org" }), authEnv);
+    const sessionCookie = getCookie(
+      await authHandlers.handleVerify(post("/api/auth/verify", { token: sent[0]!.token }), authEnv),
+      "cs_session",
+    );
+
+    const regOpts = (
+      (await (
+        await passkeyHandlers.handleRegisterOptions(
+          post("/api/auth/passkey/register/options", {}, sessionCookie),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const authenticator = await generateFixtureAuthenticator(COSE_ALG_ML_DSA_65);
+    const validReg = await authenticator.buildRegistrationResponse(regOpts.challenge);
+
+    const badRegPayloads: unknown[] = [
+      { type: "public-key", id: validReg.id },
+      { type: "public-key", id: validReg.id, response: { attestationObject: validReg.response.attestationObject } },
+      { type: "public-key", id: validReg.id, response: { clientDataJSON: validReg.response.clientDataJSON } },
+      { type: "wrong-type", id: validReg.id, response: validReg.response },
+      {
+        type: "public-key",
+        id: validReg.id,
+        response: { ...validReg.response, transports: ["usb", 123] },
+      },
+    ];
+    for (const badResponse of badRegPayloads) {
+      const res = await passkeyHandlers.handleRegisterVerify(
+        post("/api/auth/passkey/register/verify", { challenge: regOpts.challenge, response: badResponse }, sessionCookie),
+        authEnv,
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid" });
+    }
+
+    // Valid registration using the original challenge must still succeed (challenge was not burned).
+    const okReg = await passkeyHandlers.handleRegisterVerify(
+      post("/api/auth/passkey/register/verify", { challenge: regOpts.challenge, response: validReg }, sessionCookie),
+      authEnv,
+    );
+    expect(okReg.status).toBe(201);
+
+    const authOpts = (
+      (await (
+        await passkeyHandlers.handleAuthenticateOptions(
+          post("/api/auth/passkey/authenticate/options", {}),
+          authEnv,
+        )
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const validAssertion = await authenticator.buildAssertionResponse(authOpts.challenge, 2);
+
+    const badAuthPayloads: unknown[] = [
+      { type: "public-key", response: validAssertion.response },
+      { type: "public-key", id: validAssertion.id },
+      {
+        type: "public-key",
+        id: validAssertion.id,
+        response: {
+          authenticatorData: validAssertion.response.authenticatorData,
+          signature: validAssertion.response.signature,
+        },
+      },
+      {
+        type: "public-key",
+        id: validAssertion.id,
+        response: {
+          clientDataJSON: validAssertion.response.clientDataJSON,
+          signature: validAssertion.response.signature,
+        },
+      },
+      {
+        type: "public-key",
+        id: validAssertion.id,
+        response: {
+          clientDataJSON: validAssertion.response.clientDataJSON,
+          authenticatorData: validAssertion.response.authenticatorData,
+        },
+      },
+    ];
+    for (const badResponse of badAuthPayloads) {
+      const res = await passkeyHandlers.handleAuthenticateVerify(
+        post("/api/auth/passkey/authenticate/verify", { challenge: authOpts.challenge, response: badResponse }),
+        authEnv,
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid" });
+    }
+
+    // Valid assertion using the original challenge must still succeed (challenge was not burned).
+    const okAuth = await passkeyHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", { challenge: authOpts.challenge, response: validAssertion }),
+      authEnv,
+    );
+    expect(okAuth.status).toBe(200);
+  });
 });
