@@ -72,6 +72,20 @@ export {
 export { createD1AuthHandlers } from "./handlers.js";
 
 export {
+  createAccountLifecycleHandlers,
+  deleteMemberAccount,
+  exportMemberData,
+  pruneExpiredAuthRecords,
+  type AccountLifecycleHandlerOptions,
+  type DeleteMemberAccountOptions,
+  type DeleteMemberAccountResult,
+  type ExportMemberDataOptions,
+  type MemberDataExport,
+  type PruneExpiredAuthRecordsCounts,
+  type PruneExpiredAuthRecordsResult,
+} from "./lifecycle.js";
+
+export {
   DEFAULT_STEP_UP_CLOCK_SKEW_SECONDS,
   DEFAULT_STEP_UP_MAX_AGE_SECONDS,
   MAX_STEP_UP_MAX_AGE_SECONDS,

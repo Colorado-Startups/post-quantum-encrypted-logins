@@ -130,4 +130,20 @@ describe("architecture contracts", () => {
       AUTH_MIGRATIONS.reduce((sum, m) => sum + m.statements.length, 0),
     );
   });
+
+  it("exports ./router and includes migrations/** in ci.yml standard-paths", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+      exports: Record<string, { types: string; default: string }>;
+    };
+    expect(pkg.exports["./router"]).toEqual({
+      types: "./dist/packages/router/index.d.ts",
+      default: "./dist/packages/router/index.js",
+    });
+
+    const ciYaml = readFileSync(
+      new URL("../../.github/workflows/ci.yml", import.meta.url),
+      "utf8",
+    );
+    expect(ciYaml).toMatch(/standard-paths:\s*\|\s*(?:.*\n)*?\s*migrations\/\*\*/);
+  });
 });

@@ -40,6 +40,10 @@
     "./federation": {
       "types": "./dist/packages/federation/index.d.ts",
       "default": "./dist/packages/federation/index.js"
+    },
+    "./router": {
+      "types": "./dist/packages/router/index.d.ts",
+      "default": "./dist/packages/router/index.js"
     }
   },
   "files": [
