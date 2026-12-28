@@ -19,7 +19,7 @@ flowchart TB
 | --- | --- | --- | --- | --- |
 | **Linux** | `LoopbackSystemBrowserAuth` (`127.0.0.1:0`) | Bring-your-own or mock (`MockPasskeyProvider`) | Secret Service (pure-Rust D-Bus) | 100% `#![forbid(unsafe_code)]` |
 | **macOS** | `LoopbackSystemBrowserAuth` (`127.0.0.1:0`) | `ASAuthorizationController` (`crates/pq-auth-tauri/ios/`) | macOS Keychain | 100% `#![forbid(unsafe_code)]` |
-| **iOS** | `IosSystemBrowserAuth` (`ASWebAuthenticationSession` + Universal Links / custom scheme) | `IosPasskeyProvider` (`ASAuthorizationController`) | iOS Protected Data Store | `deny(unsafe_code)` (single `tauri::ios_plugin_binding!` macro) |
+| **iOS** | `IosSystemBrowserAuth` (`ASWebAuthenticationSession` + Universal Links / custom scheme) | `IosPasskeyProvider` (`ASAuthorizationController`) | iOS Protected Data Store | `deny(unsafe_code)` (`tauri::ios_plugin_binding!`, `ios_plugin_init`, and `pthread_main_np` main-thread check) |
 | **Windows** | `LoopbackSystemBrowserAuth` (`127.0.0.1:0`) | `WindowsHelloPasskeyProvider` (`webauthn.dll`) | Windows Credential Manager (chunked) | `deny(unsafe_code)` (isolated `windows_passkey::ffi` module only) |
 
 `crates/pq-auth-native` stays **100% `#![forbid(unsafe_code)]`** on every platform and builds on headless Linux CI without Apple or Windows SDKs.
@@ -89,12 +89,6 @@ Serve `https://auth.example.org/.well-known/apple-app-site-association` with `Co
 
 > **Bundled federation note:** `packages/federation/` accepts HTTPS Universal Links and loopback HTTP redirects only. On iOS, using bundled federation requires iOS 17.4+ with Universal Links; `IosSystemBrowserAuth::with_custom_scheme` is strictly for external OAuth/OIDC authorization servers configured for private-use scheme redirects.
 
-### iOS Threading & Passkey Constraints
-
-- **Off-main-thread requirement:** Call synchronous `TauriIosMobileChannel::invoke_json` from a worker thread (such as `tauri::async_runtime::spawn_blocking`, matching `plugin.rs`), or call `TauriIosMobileChannel::invoke_json_async` from async code. Calling `invoke_json` on the iOS main thread returns `main_thread_blocked` immediately instead of deadlocking `DispatchQueue.main.async`.
-- **`excludeCredentials` on iOS < 17.4:** Apple only supports `excludedCredentials` on iOS 17.4+ / macOS 14.4+. The Swift plugin rejects non-empty `excludeCredentials` with `not_supported` on older OS versions so existing passkeys are never silently overwritten (first-time enrollment with empty `excludeCredentials` remains available).
-- **Platform algorithm support:** Apple's `ASAuthorizationPlatformPublicKeyCredentialProvider` currently creates ES256 (`-7`) platform passkeys. When `pubKeyCredParams` omits `-7` (such as PQ-only `[-49, -48, -50]`), `registerPasskey` rejects with `not_supported` before presenting Face ID.
-
 ```xml
 <key>CFBundleURLTypes</key>
 <array>
@@ -109,7 +103,13 @@ Serve `https://auth.example.org/.well-known/apple-app-site-association` with `Co
 </array>
 ```
 
-Set `prefers_ephemeral_session: true` on `SystemBrowserAuthOptions` when you want `ASWebAuthenticationSession` to skip shared Safari cookies (Maps to `prefersEphemeralWebBrowserSession`).
+Set `prefers_ephemeral_session: true` on `SystemBrowserAuthOptions` when you want `ASWebAuthenticationSession` to skip shared Safari cookies (maps to `prefersEphemeralWebBrowserSession`).
+
+### iOS Threading & Passkey Constraints
+
+- **Off-main-thread requirement:** Call synchronous `TauriIosMobileChannel::invoke_json` from a worker thread (such as `tauri::async_runtime::spawn_blocking`, matching `plugin.rs`), or call `TauriIosMobileChannel::invoke_json_async` from async code. Calling `invoke_json` on the iOS main thread returns `main_thread_blocked` immediately instead of deadlocking `DispatchQueue.main.async`.
+- **`excludeCredentials` on iOS < 17.4:** Apple only supports `excludedCredentials` on iOS 17.4+ / macOS 14.4+. The Swift plugin rejects non-empty `excludeCredentials` with `not_supported` on older OS versions so existing passkeys are never silently overwritten (first-time enrollment with empty `excludeCredentials` remains available).
+- **Platform algorithm support:** Apple's `ASAuthorizationPlatformPublicKeyCredentialProvider` currently creates ES256 (`-7`) platform passkeys. When `pubKeyCredParams` omits `-7` (such as PQ-only `[-49, -48, -50]`), `registerPasskey` rejects with `not_supported` before presenting Face ID.
 
 ## Windows Hello Build Prerequisites
 

@@ -38,7 +38,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 
 ## Install
 
-> Note: Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published before `.github/workflows/release.yml`), while npmjs.org and `crates.io` do not have a published package yet. npmjs.org requires a one-time authenticated bootstrap publish (for example `0.0.0-stage`) to create the package page and configure Trusted Publishing (`Colorado-Startups` / `post-quantum-encrypted-logins` / `release.yml`), after which the first automated npm/`crates.io` publish should bump the version (for example `0.1.1` or `0.2.0`, updating `examples/cloudflare-worker/package.json` to match) and cut a new matching tag rather than moving `v0.1.0`. Once published via `.github/workflows/release.yml`, install with the snippets below.
+> Note: `@colorado-startups/post-quantum-encrypted-logins` is published on npmjs.org via `.github/workflows/release.yml` OIDC Trusted Publishing (`v0.1.1` live; `v0.2.0` adds PQ-10 native passkey and mobile browser bridges; git tag and GitHub Release `v0.1.0` remain immutable at `d814e098`). The Rust crates (`pq-auth-native` and `pq-auth-tauri`) are not yet published on `crates.io`.
 
 ### TypeScript / Cloudflare Workers (npm)
 
@@ -64,12 +64,12 @@ npm install @colorado-startups/post-quantum-encrypted-logins
 
 ```toml
 [dependencies]
-pq-auth-native = "0.1"
+pq-auth-native = "0.2"
 # Optional OS keychain backends (macOS/iOS Keychain, Windows Credential Manager, Linux Secret Service):
-# pq-auth-native = { version = "0.1", features = ["os-keychain"] }
+# pq-auth-native = { version = "0.2", features = ["os-keychain"] }
 ```
 
-Before `v0.1.0` is published to `crates.io`, depend on the repository directly via Git:
+Until `pq-auth-native` is published to `crates.io`, depend on the repository directly via Git:
 
 ```toml
 [dependencies]

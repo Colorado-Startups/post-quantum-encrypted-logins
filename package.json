@@ -1,6 +1,6 @@
 {
   "name": "@colorado-startups/post-quantum-encrypted-logins",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Open-source post-quantum encrypted logins SDK for Cloudflare Workers + D1 and native Mac, Windows, Linux, and iOS apps.",
   "license": "Apache-2.0",
   "type": "module",
