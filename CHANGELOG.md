@@ -30,7 +30,7 @@ Preparing initial `0.1.0` release across the TypeScript Cloudflare Workers + D1 
 | `PQ-12` | [#55](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/55) | Unified `createPqAuthRouter` / `createPqAuthWorker`, account lifecycle, scheduled pruning (`#17`) |
 | `PQ-13` | [#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57) | `tools/pq-keygen.mjs`, batched D1 envelope rotation, `tools/verify-edge-pq.mjs`, runbook (`#56`) |
 | `#49` | [#58](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/58) | Adopted published `@colorado-startups/ai-application-connectors@^0.1.0` (23 AI clients), removed `.npmrc` |
-| `PQ-14` | Pending | Standalone `examples/cloudflare-worker/`, `npm run check:pack`, `release.yml`, `CHANGELOG.md`, install docs |
+| `PQ-14` | [#59](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/59) | Standalone `examples/cloudflare-worker/`, `npm run check:pack`, `release.yml`, `CHANGELOG.md`, install docs |
 
 ### Added
 
