@@ -214,7 +214,14 @@ import {
 } from "@colorado-startups/post-quantum-encrypted-logins";
 import { generateMlDsa65KeyPair, generateMlKem768KeyPair } from "@colorado-startups/post-quantum-encrypted-logins/core";
 import { createD1AuthHandlers, requireStepUp } from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-d1";
-import { AUTH_MIGRATIONS, createDurableObjectAuthDb } from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-do";
+import {
+  AUTH_MIGRATIONS,
+  DEFAULT_AUTH_SWEEP_INTERVAL_MS,
+  createDurableObjectAuthDb,
+  createDurableObjectAuthSweeper,
+  ensureAuthSweepAlarm,
+  handleAuthSweepAlarm,
+} from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-do";
 import { COSE_ALG_ML_DSA_65, createWebAuthnHandlers } from "@colorado-startups/post-quantum-encrypted-logins/webauthn";
 import { createTotpHandlers, rotateTotpEnvelopesBatch } from "@colorado-startups/post-quantum-encrypted-logins/totp";
 import { OAUTH_PROVIDER_IDS, createOAuthHandlers } from "@colorado-startups/post-quantum-encrypted-logins/oauth";
@@ -233,7 +240,11 @@ assert.equal(typeof generateMlKem768KeyPair, "function");
 assert.equal(typeof createD1AuthHandlers, "function");
 assert.equal(typeof requireStepUp, "function");
 assert.equal(AUTH_MIGRATIONS.length, 5);
+assert.equal(DEFAULT_AUTH_SWEEP_INTERVAL_MS, 3_600_000);
 assert.equal(typeof createDurableObjectAuthDb, "function");
+assert.equal(typeof createDurableObjectAuthSweeper, "function");
+assert.equal(typeof ensureAuthSweepAlarm, "function");
+assert.equal(typeof handleAuthSweepAlarm, "function");
 assert.equal(COSE_ALG_ML_DSA_65, -49);
 assert.equal(typeof createWebAuthnHandlers, "function");
 assert.equal(typeof createTotpHandlers, "function");
@@ -276,8 +287,13 @@ import {
 } from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-d1";
 import {
   AUTH_MIGRATIONS,
+  DEFAULT_AUTH_SWEEP_INTERVAL_MS,
   createDurableObjectAuthDb,
+  createDurableObjectAuthSweeper,
+  ensureAuthSweepAlarm,
+  handleAuthSweepAlarm,
   type AuthMigration,
+  type AuthSweepAlarmResult,
 } from "@colorado-startups/post-quantum-encrypted-logins/cloudflare-do";
 import {
   createWebAuthnHandlers,
@@ -328,6 +344,11 @@ export type CheckTypes = {
   d1: typeof createD1AuthHandlers;
   d1Env: D1AuthEnv;
   doDb: typeof createDurableObjectAuthDb;
+  doSweepInterval: typeof DEFAULT_AUTH_SWEEP_INTERVAL_MS;
+  doSweeper: typeof createDurableObjectAuthSweeper;
+  doEnsureAlarm: typeof ensureAuthSweepAlarm;
+  doHandleAlarm: typeof handleAuthSweepAlarm;
+  doSweepResult: AuthSweepAlarmResult;
   webauthn: typeof createWebAuthnHandlers;
   webauthnOpts: WebAuthnHandlerOptions;
   totp: typeof rotateTotpEnvelopesBatch;

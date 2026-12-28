@@ -33,6 +33,7 @@ First npmjs.org OIDC Trusted Publishing release of `@colorado-startups/post-quan
 | `PQ-13` | [#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57) | `tools/pq-keygen.mjs`, batched D1 envelope rotation, `tools/verify-edge-pq.mjs`, runbook (`#56`) |
 | `#49` | [#58](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/58) | Adopted published `@colorado-startups/ai-application-connectors@^0.1.0` (23 AI clients), removed `.npmrc` |
 | `PQ-14` | [#59](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/59) | Standalone `examples/cloudflare-worker/`, `npm run check:pack`, `release.yml`, `CHANGELOG.md`, install docs |
+| `PQ-16` | [#60](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/60) | `workerd` `10 ms` Free CPU budget benchmark (`npm run bench:worker`), Free vs Paid docs, zero-cron DO `alarm()` sweep helper |
 
 ### Added
 
@@ -43,6 +44,7 @@ First npmjs.org OIDC Trusted Publishing release of `@colorado-startups/post-quan
 - **Unified router & runnable example (`packages/router`, `examples/cloudflare-worker`)**: Single Web Standards `createPqAuthRouter` / `createPqAuthWorker` entrypoint, `handleScheduledCleanup`, and standalone Worker template with placeholder D1/rate-limit config, `webcrypto_modern_algorithms`, and observability enabled.
 - **Native Rust crates (`crates/pq-auth-native`, `crates/pq-auth-tauri`)**: Pure-Rust `#![forbid(unsafe_code)]` FIPS 204 `ML-DSA-65` verifier, PKCE `S256` in `Zeroizing<String>`, RFC 8252 loopback server, `SecretStore` with feature-gated OS keychains, `SessionManager`, and zero-WebView Tauri 2 IPC bridge.
 - **Operator tooling & release pipeline (`tools/`, `.github/workflows/release.yml`)**: `pq-keygen.mjs`, `verify-edge-pq.mjs`, `docs/key-rotation.md`, `check-pack.mjs` (`npm pack` subpath + `NodeNext`/`Bundler` TypeScript + example Worker smoke test), and tag-triggered CI + `secret-scan` + npm OIDC provenance publish + `cargo publish --dry-run --locked -p pq-auth-native`.
+- **Zero-cron DO `alarm()` sweep & `workerd` CPU budget suite (`packages/cloudflare-do/alarm-sweep.ts`, `test/worker/cpu-budget.worker.test.ts`)**: `createDurableObjectAuthSweeper`, `ensureAuthSweepAlarm`, and `handleAuthSweepAlarm` reusing `pruneExpiredAuthRecords` with bounded intervals (`60s` to `30d`), `rescheduleWhenIdle: false` idle stop, optional external `db` override, and strict `founders_waitlist` isolation, plus `npm run bench:worker` and Free (`10 ms`) vs Paid (`30M CPU ms`/month) tables in `README.md` and `THREAT-MODEL.md`.
 
 ### Security
 
