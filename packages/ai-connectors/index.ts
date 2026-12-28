@@ -30,8 +30,25 @@ export {
 } from "./metadata.js";
 
 export {
+  CIMD_FETCH_TIMEOUT_MS,
+  CIMD_USER_AGENT,
+  DEFAULT_CIMD_CACHE_TTL_SECONDS,
+  MAX_CIMD_BODY_BYTES,
+  MAX_CIMD_REDIRECT_URIS,
+  MAX_CIMD_URL_LENGTH,
+  fetchCimdClientMetadata,
+  isCimdClientId,
+  isSafePublicHttpsUrl,
+  normalizeResourceUrl,
+  resourceMatches,
+  type CimdClientMetadata,
+} from "./cimd.js";
+
+export {
   AI_CONNECTOR_D1_TABLES,
+  AI_CONNECTOR_INITIAL_SCHEMA_STATEMENTS,
   AI_CONNECTOR_SCHEMA_STATEMENTS,
+  AI_GRANT_REFRESH_SCOPES_MIGRATION_STATEMENTS,
   DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
   DEFAULT_AUTH_CODE_TTL_SECONDS,
   DEFAULT_MAX_DCR_CLIENTS,
@@ -48,8 +65,10 @@ export {
   redeemPairingCode,
   refreshAiClientGrant,
   registerDcrClient,
+  resolveOAuthClient,
   revokeMemberAiGrant,
   revokeTokenByValue,
+  upsertCimdClient,
   verifyAiConnectorAccessToken,
   type AiConnectorD1Table,
   type DcrClientRecord,
@@ -59,5 +78,7 @@ export {
 
 export {
   createAiConnectorHandlers,
+  type AiAuthorizeConsentContext,
+  type AiAuthorizeErrorContext,
   type AiConnectorHandlerOptions,
 } from "./handlers.js";

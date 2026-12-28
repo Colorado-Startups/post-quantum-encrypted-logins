@@ -85,7 +85,7 @@ describe("architecture contracts", () => {
     }
   });
 
-  it("exports ./cloudflare-do and keeps AUTH_MIGRATIONS synced with migrations/0001..0004", () => {
+  it("exports ./cloudflare-do and keeps AUTH_MIGRATIONS synced with migrations/0001..0005", () => {
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
       exports: Record<string, { types: string; default: string }>;
     };
@@ -114,6 +114,7 @@ describe("architecture contracts", () => {
       "0002_webauthn_totp",
       "0003_ai_connectors",
       "0004_federation",
+      "0005_ai_grant_refresh_scopes",
     ]);
 
     for (const migration of AUTH_MIGRATIONS) {

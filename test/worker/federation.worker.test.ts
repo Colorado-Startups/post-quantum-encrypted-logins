@@ -731,4 +731,272 @@ describe("federation IdP & companion end-to-end (workerd + D1)", () => {
       email_verified: false,
     });
   });
+
+  it("supports browser GET /authorize, login redirect, consent modes, and 302 callback redirect (PQ-15)", async () => {
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const { cookie, memberId } = await createVerifiedMember(
+      "fed-browser@example.org",
+      d1Env,
+      "Ada Lovelace",
+    );
+    const now = new Date();
+    await env.DB.prepare(
+      "INSERT INTO community_members (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    )
+      .bind("unv_fed_browser", "unv-browser@example.org", now.toISOString(), now.toISOString())
+      .run();
+    const unvSession = await createMemberSession(env.DB, "unv_fed_browser", now, 86_400);
+    const unvCookie = `cs_session=${unvSession.token}`;
+
+    const pq = await generateMlDsa65KeyPair(true);
+    const keyring = createFederationSigningKeyring({
+      active: { kid: "browser-pq-1", privateKey: pq.privateKey, publicKey: pq.publicKey },
+    });
+    const clientCallback = "http://127.0.0.1:54399/callback";
+    const idp = createFederationIdpHandlers({
+      issuer: ISSUER,
+      keyring,
+      allowedAudiences: [COMPANION_ORIGIN],
+      clients: [
+        {
+          clientId: "companion-browser",
+          redirectUris: [`${COMPANION_ORIGIN}/oidc/callback`, "http://127.0.0.1/callback"],
+          idTokenAlg: "ML-DSA-65",
+        },
+      ],
+    });
+
+    const pkce = await createPkce();
+    const validParams = new URLSearchParams({
+      response_type: "code",
+      client_id: "companion-browser",
+      redirect_uri: clientCallback,
+      code_challenge: pkce.codeChallenge,
+      code_challenge_method: "S256",
+      scope: "openid email profile",
+      state: "fed-st-1",
+      nonce: "fed-nonce-1",
+    });
+
+    // Invalid client_id or redirect_uri returns inline 400 without redirecting
+    const badClient = await idp.handleAuthorizeGet(
+      new Request(
+        `${ISSUER}/api/federation/authorize?response_type=code&client_id=nope&redirect_uri=${encodeURIComponent(clientCallback)}`,
+      ),
+      d1Env,
+    );
+    expect(badClient.status).toBe(400);
+    expect(badClient.headers.get("Location")).toBeNull();
+
+    const badRedirect = await idp.handleAuthorizeGet(
+      new Request(
+        `${ISSUER}/api/federation/authorize?response_type=code&client_id=companion-browser&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&scope=openid`,
+      ),
+      d1Env,
+    );
+    expect(badRedirect.status).toBe(400);
+    expect(badRedirect.headers.get("Location")).toBeNull();
+
+    // Unauthenticated GET /authorize redirects 302 to /login?next=...
+    const unauthGet = await idp.handleAuthorizeGet(
+      new Request(`${ISSUER}/api/federation/authorize?${validParams.toString()}`),
+      d1Env,
+    );
+    expect(unauthGet.status).toBe(302);
+    const loginLoc = new URL(unauthGet.headers.get("Location")!, ISSUER);
+    expect(loginLoc.pathname).toBe("/login");
+    expect(loginLoc.searchParams.get("next")).toContain("/api/federation/authorize?");
+
+    // Unverified email on strict client returns inline 403 without redirecting
+    const unvGet = await idp.handleAuthorizeGet(
+      new Request(`${ISSUER}/api/federation/authorize?${validParams.toString()}`, {
+        headers: { Cookie: unvCookie },
+      }),
+      d1Env,
+    );
+    expect(unvGet.status).toBe(403);
+    expect(unvGet.headers.get("Location")).toBeNull();
+
+    // Authenticated GET /authorize renders CSP-hardened consent HTML
+    const consentGet = await idp.handleAuthorizeGet(
+      new Request(`${ISSUER}/api/federation/authorize?${validParams.toString()}`, {
+        headers: { Cookie: cookie, Accept: "text/html" },
+      }),
+      d1Env,
+    );
+    expect(consentGet.status).toBe(200);
+    expect(consentGet.headers.get("Cache-Control")).toBe("no-store");
+    expect(consentGet.headers.get("Referrer-Policy")).toBe("same-origin");
+    expect(consentGet.headers.get("Content-Security-Policy")).toContain(
+      "form-action 'self' http://127.0.0.1:54399",
+    );
+    const html = await consentGet.text();
+    expect(html).toContain("companion-browser");
+    expect(html).toContain('name="decision" value="approve"');
+    expect(html).toContain('name="decision" value="deny"');
+
+    // Cross-site form POST rejected by CSRF check
+    const csrfPost = await idp.handleAuthorize(
+      new Request(`${ISSUER}/api/federation/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://evil.example",
+          "Sec-Fetch-Site": "cross-site",
+          Cookie: cookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(csrfPost.status).toBe(403);
+
+    // Deny redirects 302 with error=access_denied
+    const denyPost = await idp.handleAuthorize(
+      new Request(`${ISSUER}/api/federation/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ISSUER,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: cookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "deny" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(denyPost.status).toBe(302);
+    const denyLoc = new URL(denyPost.headers.get("Location")!);
+    expect(denyLoc.searchParams.get("error")).toBe("access_denied");
+    expect(denyLoc.searchParams.get("state")).toBe("fed-st-1");
+
+    // Approve form POST redirects 302 with code + state -> /token -> verified ML-DSA-65 ID token + /userinfo
+    const approvePost = await idp.handleAuthorize(
+      new Request(`${ISSUER}/api/federation/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ISSUER,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: cookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(validParams), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(approvePost.status).toBe(302);
+    const cbUrl = new URL(approvePost.headers.get("Location")!);
+    expect(cbUrl.origin + cbUrl.pathname).toBe(clientCallback);
+    expect(cbUrl.searchParams.get("state")).toBe("fed-st-1");
+    const code = cbUrl.searchParams.get("code")!;
+
+    const tokRes = await idp.handleToken(
+      new Request(`${ISSUER}/api/federation/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: "companion-browser",
+          code,
+          redirect_uri: clientCallback,
+          code_verifier: pkce.codeVerifier,
+        }).toString(),
+      }),
+      d1Env,
+    );
+    expect(tokRes.status).toBe(200);
+    const tok = (await tokRes.json()) as { access_token: string; id_token: string };
+
+    const verifier = createRemoteJwksVerifier({
+      jwksUrl: `${ISSUER}/.well-known/jwks.json`,
+      fetchImpl: async () => await idp.handleJwks(),
+    });
+    const idv = await verifier.verifyIdToken(tok.id_token, {
+      expectedIss: ISSUER,
+      expectedAud: "companion-browser",
+      expectedNonce: "fed-nonce-1",
+      allowedAlgs: ["ML-DSA-65"],
+    });
+    expect(idv.ok).toBe(true);
+    if (idv.ok) {
+      expect(idv.claims.sub).toBe(memberId);
+      expect(idv.claims.email).toBe("fed-browser@example.org");
+    }
+
+    const userInfo = await idp.handleUserInfo(
+      new Request(`${ISSUER}/api/federation/userinfo`, {
+        headers: { Authorization: `Bearer ${tok.access_token}` },
+      }),
+      d1Env,
+    );
+    expect(userInfo.status).toBe(200);
+    expect(await userInfo.json()).toEqual({
+      sub: memberId,
+      email: "fed-browser@example.org",
+      email_verified: true,
+      name: "Ada Lovelace",
+    });
+
+    // Invalid scope token redirects with error=invalid_scope (not stripped silently)
+    const badScopeGet = await idp.handleAuthorizeGet(
+      new Request(
+        `${ISSUER}/api/federation/authorize?response_type=code&client_id=companion-browser&redirect_uri=${encodeURIComponent(clientCallback)}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&scope=${encodeURIComponent("openid bad$scope")}&state=fed-st-2`,
+      ),
+      d1Env,
+    );
+    expect(badScopeGet.status).toBe(302);
+    const badScopeLoc = new URL(badScopeGet.headers.get("Location")!);
+    expect(badScopeLoc.searchParams.get("error")).toBe("invalid_scope");
+    expect(badScopeLoc.searchParams.get("state")).toBe("fed-st-2");
+
+    // Custom renderConsent and consentPath modes
+    const customIdp = createFederationIdpHandlers({
+      issuer: ISSUER,
+      keyring,
+      allowedAudiences: [COMPANION_ORIGIN],
+      clients: [
+        {
+          clientId: "companion-browser",
+          redirectUris: [`${COMPANION_ORIGIN}/oidc/callback`, "http://127.0.0.1/callback"],
+        },
+      ],
+      renderConsent: (ctx) =>
+        new Response(JSON.stringify({ custom: true, clientId: ctx.client.clientId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    const customRes = await customIdp.handleAuthorizeGet(
+      new Request(`${ISSUER}/api/federation/authorize?${validParams.toString()}`, {
+        headers: { Cookie: cookie },
+      }),
+      d1Env,
+    );
+    expect(customRes.status).toBe(200);
+    expect(customRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await customRes.json()).toEqual({ custom: true, clientId: "companion-browser" });
+
+    const redirectIdp = createFederationIdpHandlers({
+      issuer: ISSUER,
+      keyring,
+      allowedAudiences: [COMPANION_ORIGIN],
+      clients: [
+        {
+          clientId: "companion-browser",
+          redirectUris: [`${COMPANION_ORIGIN}/oidc/callback`, "http://127.0.0.1/callback"],
+        },
+      ],
+      consentPath: "/oauth/consent",
+    });
+    const redirRes = await redirectIdp.handleAuthorizeGet(
+      new Request(`${ISSUER}/api/federation/authorize?${validParams.toString()}`, {
+        headers: { Cookie: cookie },
+      }),
+      d1Env,
+    );
+    expect(redirRes.status).toBe(302);
+    const consentLoc = new URL(redirRes.headers.get("Location")!, ISSUER);
+    expect(consentLoc.pathname).toBe("/oauth/consent");
+    expect(consentLoc.searchParams.get("nonce")).toBe("fed-nonce-1");
+  });
 });

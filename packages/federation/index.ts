@@ -84,6 +84,8 @@ export {
 
 export {
   createFederationIdpHandlers,
+  type FederationAuthorizeConsentContext,
+  type FederationAuthorizeErrorContext,
   type FederationIdpHandlerOptions,
   type FederationOidcClient,
 } from "./handlers.js";

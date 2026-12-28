@@ -127,7 +127,7 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
     await expect(db.batch([foreignStmt])).rejects.toThrow(TypeError);
   });
 
-  it("applies all 4 auth migrations idempotently, enables foreign keys, and rolls back failed custom migrations", () => {
+  it("applies all 5 auth migrations idempotently, enables foreign keys, and rolls back failed custom migrations", () => {
     const { db, storage } = createNodeSqliteStorage();
     const fixedNow = () => new Date("2026-12-25T12:00:00Z");
 
@@ -137,6 +137,7 @@ describe("PQ-8 cloudflare-do unit adapter & migrations", () => {
       "0002_webauthn_totp",
       "0003_ai_connectors",
       "0004_federation",
+      "0005_ai_grant_refresh_scopes",
     ]);
     expect(first.skipped).toEqual([]);
 

@@ -76,6 +76,7 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
       "0002_webauthn_totp",
       "0003_ai_connectors",
       "0004_federation",
+      "0005_ai_grant_refresh_scopes",
     ]);
     expect(initA.skipped).toEqual([]);
 
@@ -501,7 +502,7 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
         redirectUri: "http://127.0.0.1/cb",
         codeChallenge: pkce.codeChallenge,
         codeChallengeMethod: "S256",
-        scopes: ["profile:read"],
+        scopes: ["mcp:read", "profile:read"],
         now: t2,
       });
       expect(authCode.ok).toBe(true);
@@ -523,12 +524,33 @@ describe("PQ-8 Durable Object SQLite adapter full D1 parity (workerd)", () => {
       });
       expect(verifiedToken.ok).toBe(true);
 
-      const refreshed = await refreshAiClientGrant(db, {
+      // Downscoped refresh narrows access token scopes while preserving refresh_scopes
+      const refreshedNarrow = await refreshAiClientGrant(db, {
         refreshToken: exchanged.refreshToken,
         clientId: c2.client.clientId,
+        scopes: ["mcp:read"],
         now: t2,
       });
-      expect(refreshed.ok).toBe(true);
+      expect(refreshedNarrow.ok).toBe(true);
+      if (!refreshedNarrow.ok) return;
+      expect(refreshedNarrow.scopes).toEqual(["mcp:read"]);
+      expect(
+        await verifyAiConnectorAccessToken(db, refreshedNarrow.accessToken, {
+          requiredScopes: ["profile:read"],
+          now: t2,
+        }),
+      ).toEqual({ ok: false, code: "insufficient_scope", required: ["profile:read"] });
+
+      const refreshedRestored = await refreshAiClientGrant(db, {
+        refreshToken: refreshedNarrow.refreshToken,
+        clientId: c2.client.clientId,
+        scopes: ["mcp:read", "profile:read"],
+        now: t2,
+      });
+      expect(refreshedRestored.ok).toBe(true);
+      if (refreshedRestored.ok) {
+        expect(refreshedRestored.scopes).toEqual(["mcp:read", "profile:read"]);
+      }
       // Replaying rotated refresh token fails
       expect(
         await refreshAiClientGrant(db, {

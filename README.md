@@ -33,7 +33,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Planned (`P1`) | Unified Worker auth router, account lifecycle (delete/export), and scheduled cleanup |
 | PQ-13 | `tools/` / CLI | Planned (`P2`) | PQ key generation, batched D1 envelope rotation, and edge diagnostics tooling |
 | PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Planned (`P2`) | Runnable Cloudflare Worker example and trusted npm / `crates.io` release pipeline |
-| PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Planned (`P1`) | Browser-facing `GET /authorize` and interactive consent flow for AI connectors and OIDC federation |
+| PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
 
 ## Cloudflare Workers + D1 Quickstart
 
