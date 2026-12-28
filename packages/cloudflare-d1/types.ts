@@ -80,6 +80,7 @@ export interface SafeMember {
 
 export interface SessionMember extends MemberRow {
   token_hash: string;
+  session_created_at: string;
   session_expires_at: string;
 }
 

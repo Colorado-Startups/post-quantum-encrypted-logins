@@ -47,9 +47,11 @@ export {
 } from "./engine.js";
 
 export {
+  DEFAULT_VERIFY_RESEND_COOLDOWN_SECONDS,
   completePendingOAuthSignup,
   findOAuthIdentity,
   listMemberOAuthIdentities,
+  resendPendingOAuthVerification,
   resolveOAuthCallbackIdentity,
   unlinkOAuthIdentity,
   type MemberOAuthIdentityRow,

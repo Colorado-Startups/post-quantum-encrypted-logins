@@ -17,16 +17,20 @@ import {
   createAuthToken,
   createMemberSession,
   DEFAULT_CONSENT_VERSION,
+  generateOpaqueToken,
   isEmailSuppressed,
   isValidEmail,
   normalizeEmail,
   SESSION_TTL_SECONDS,
+  sha256Hex,
   singleLine,
   toSafeMember,
   type D1LikeDatabase,
   type MemberRow,
   type SafeMember,
 } from "../cloudflare-d1/index.js";
+
+export const DEFAULT_VERIFY_RESEND_COOLDOWN_SECONDS = 300;
 import type { OAuthProviderId } from "./catalog.js";
 import type { OAuthProfile } from "./engine.js";
 
@@ -94,6 +98,9 @@ export type ResolveOAuthCallbackResult =
         | "session_required"
         | "verify_existing_account"
         | "exchange_failed";
+      pendingResendCandidate?:
+        | { memberId: string; email: string; displayName: string | null }
+        | undefined;
     };
 
 export async function resolveOAuthCallbackIdentity(
@@ -154,10 +161,29 @@ export async function resolveOAuthCallbackIdentity(
     }
 
     const linkedMember = await db
-      .prepare("SELECT email_verified_at FROM community_members WHERE id = ?")
+      .prepare("SELECT id, email, display_name, email_verified_at FROM community_members WHERE id = ?")
       .bind(existingLink.member_id)
-      .first<{ email_verified_at: string | null }>();
-    if (!linkedMember || linkedMember.email_verified_at === null) {
+      .first<{
+        id: string;
+        email: string;
+        display_name: string | null;
+        email_verified_at: string | null;
+      }>();
+    if (!linkedMember) {
+      return { outcome: "error", code: "verify_existing_account" };
+    }
+    if (linkedMember.email_verified_at === null) {
+      if (existingLink.email_verified === 0) {
+        return {
+          outcome: "error",
+          code: "verify_existing_account",
+          pendingResendCandidate: {
+            memberId: linkedMember.id,
+            email: linkedMember.email,
+            displayName: linkedMember.display_name,
+          },
+        };
+      }
       return { outcome: "error", code: "verify_existing_account" };
     }
 
@@ -547,6 +573,115 @@ export async function completePendingOAuthSignup(
 }
 
 /**
+ * Conditionally issues a fresh `verify_email` token for an unverified pending
+ * OAuth signup when a repeated callback proves control of the same
+ * `(provider, provider_subject)` and no `verify_email` token was issued within
+ * `cooldownSeconds`. Sends only to the email already stored on the account.
+ */
+export async function resendPendingOAuthVerification(
+  db: D1LikeDatabase,
+  input: {
+    memberId: string;
+    provider: OAuthProviderId;
+    subject: string;
+    cooldownSeconds?: number | undefined;
+    tokenTtlSeconds?: number | undefined;
+    now?: Date | undefined;
+  },
+): Promise<
+  | {
+      resent: true;
+      memberId: string;
+      email: string;
+      displayName: string | null;
+      token: string;
+      expiresAt: string;
+    }
+  | { resent: false }
+> {
+  const member = await db
+    .prepare("SELECT id, email, display_name, email_verified_at FROM community_members WHERE id = ?")
+    .bind(input.memberId)
+    .first<{
+      id: string;
+      email: string;
+      display_name: string | null;
+      email_verified_at: string | null;
+    }>();
+  if (!member || member.email_verified_at !== null) {
+    return { resent: false };
+  }
+
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+  const cooldownSeconds = input.cooldownSeconds ?? DEFAULT_VERIFY_RESEND_COOLDOWN_SECONDS;
+  if (!Number.isInteger(cooldownSeconds) || cooldownSeconds < 0) {
+    throw new Error("cooldownSeconds must be a non-negative integer");
+  }
+  const cutoffIso = new Date(now.getTime() - cooldownSeconds * 1000).toISOString();
+  const tokenTtl = input.tokenTtlSeconds ?? AUTH_TOKEN_TTL_SECONDS;
+  const expiresAt = new Date(now.getTime() + tokenTtl * 1000).toISOString();
+  const token = generateOpaqueToken(32);
+  const tokenHash = await sha256Hex(token);
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO member_auth_tokens (token_hash, member_id, purpose, expires_at, created_at)
+         SELECT ?, m.id, 'verify_email', ?, ?
+         FROM community_members m
+         INNER JOIN member_oauth_identities i ON i.member_id = m.id
+         WHERE m.id = ?
+           AND m.email_verified_at IS NULL
+           AND i.provider = ?
+           AND i.provider_subject = ?
+           AND i.email_verified = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM member_auth_tokens t
+             WHERE t.member_id = m.id
+               AND t.purpose = 'verify_email'
+               AND t.created_at > ?
+           )`,
+      )
+      .bind(
+        tokenHash,
+        expiresAt,
+        nowIso,
+        member.id,
+        input.provider,
+        input.subject,
+        cutoffIso,
+      ),
+    db
+      .prepare(
+        `DELETE FROM member_auth_tokens
+         WHERE member_id = ?
+           AND purpose = 'verify_email'
+           AND consumed_at IS NULL
+           AND token_hash != ?
+           AND EXISTS (
+             SELECT 1 FROM member_auth_tokens
+             WHERE token_hash = ? AND member_id = ?
+           )`,
+      )
+      .bind(member.id, tokenHash, tokenHash, member.id),
+  ]);
+
+  if ((results[0]?.meta.changes ?? 0) === 0) {
+    return { resent: false };
+  }
+
+  return {
+    resent: true,
+    memberId: member.id,
+    email: member.email,
+    displayName: member.display_name,
+    token,
+    expiresAt,
+  };
+}
+
+/**
  * Unlinks an OAuth identity with an atomic SQL lockout guard so concurrent
  * unlink calls can never remove a member's last remaining sign-in method.
  */
@@ -554,7 +689,10 @@ export async function unlinkOAuthIdentity(
   db: D1LikeDatabase,
   memberId: string,
   identityId: string,
-  opts?: { allowPasskeyAsFallback?: boolean | undefined },
+  opts?: {
+    allowPasskeyAsFallback?: boolean | undefined;
+    allowEmailMagicLinkFallback?: boolean | undefined;
+  },
 ): Promise<{ ok: true; unlinked: string } | { ok: false; code: "not_found" | "last_login_method" }> {
   const target = await db
     .prepare("SELECT id FROM member_oauth_identities WHERE id = ? AND member_id = ?")
@@ -564,40 +702,40 @@ export async function unlinkOAuthIdentity(
     return { ok: false, code: "not_found" };
   }
 
-  const sql = opts?.allowPasskeyAsFallback
-    ? `DELETE FROM member_oauth_identities
-       WHERE id = ? AND member_id = ?
-         AND (
-           EXISTS (
+  const allowEmailMagicLinkFallback = opts?.allowEmailMagicLinkFallback ?? true;
+  const fallbackClauses: string[] = [
+    allowEmailMagicLinkFallback
+      ? `EXISTS (
              SELECT 1 FROM community_members
              WHERE id = ? AND (password_hash IS NOT NULL OR email_verified_at IS NOT NULL)
-           )
-           OR (
+           )`
+      : `EXISTS (
+             SELECT 1 FROM community_members
+             WHERE id = ? AND password_hash IS NOT NULL
+           )`,
+    `(
              SELECT COUNT(*) FROM member_oauth_identities
              WHERE member_id = ? AND id != ?
-           ) > 0
-           OR EXISTS (
+           ) > 0`,
+  ];
+  const bindings: unknown[] = [target.id, memberId, memberId, memberId, target.id];
+
+  if (opts?.allowPasskeyAsFallback) {
+    fallbackClauses.push(
+      `EXISTS (
              SELECT 1 FROM member_passkeys WHERE member_id = ?
-           )
-         )`
-    : `DELETE FROM member_oauth_identities
+           )`,
+    );
+    bindings.push(memberId);
+  }
+
+  const sql = `DELETE FROM member_oauth_identities
        WHERE id = ? AND member_id = ?
          AND (
-           EXISTS (
-             SELECT 1 FROM community_members
-             WHERE id = ? AND (password_hash IS NOT NULL OR email_verified_at IS NOT NULL)
-           )
-           OR (
-             SELECT COUNT(*) FROM member_oauth_identities
-             WHERE member_id = ? AND id != ?
-           ) > 0
+           ${fallbackClauses.join("\n           OR ")}
          )`;
 
-  const stmt = opts?.allowPasskeyAsFallback
-    ? db.prepare(sql).bind(target.id, memberId, memberId, memberId, target.id, memberId)
-    : db.prepare(sql).bind(target.id, memberId, memberId, memberId, target.id);
-
-  const del = await stmt.run();
+  const del = await db.prepare(sql).bind(...bindings).run();
   if ((del.meta.changes ?? 0) === 0) {
     return { ok: false, code: "last_login_method" };
   }

@@ -45,7 +45,9 @@ import {
 import { buildAuthorizeUrl, exchangeCodeAndFetchProfile } from "./engine.js";
 import {
   completePendingOAuthSignup,
+  DEFAULT_VERIFY_RESEND_COOLDOWN_SECONDS,
   listMemberOAuthIdentities,
+  resendPendingOAuthVerification,
   resolveOAuthCallbackIdentity,
   unlinkOAuthIdentity,
   type OAuthIntent,
@@ -99,6 +101,8 @@ export interface OAuthHandlerOptions {
   maxJsonBytes?: number | undefined;
   rateLimitFailClosed?: boolean | undefined;
   allowPasskeyAsFallback?: boolean | undefined;
+  allowEmailMagicLinkFallback?: boolean | undefined;
+  verifyResendCooldownSeconds?: number | undefined;
   now?: (() => Date) | undefined;
   fetchImpl?: FetchLike | undefined;
   onSendAuthEmail?: ((dispatch: AuthEmailDispatch) => Promise<void> | void) | undefined;
@@ -166,6 +170,8 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
   const secureCookies = options.secureCookies ?? true;
   const maxJsonBytes = options.maxJsonBytes ?? MAX_AUTH_JSON_BYTES;
   const rateLimitFailClosed = options.rateLimitFailClosed ?? false;
+  const verifyResendCooldownSeconds =
+    options.verifyResendCooldownSeconds ?? DEFAULT_VERIFY_RESEND_COOLDOWN_SECONDS;
   const getNow = options.now ?? (() => new Date());
 
   const sessionCookieOpts = {
@@ -326,6 +332,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
     provider: OAuthProviderId,
     request: Request,
     env: OAuthEnv,
+    ctx?: ExecutionContextLike,
   ): Promise<Response> {
     const clearState = clearStateCookie(provider);
     if (
@@ -404,6 +411,53 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
     });
 
     if (resolved.outcome === "error") {
+      if (
+        resolved.code === "verify_existing_account" &&
+        resolved.pendingResendCandidate &&
+        options.onSendAuthEmail
+      ) {
+        const candidate = resolved.pendingResendCandidate;
+        const limited = await isRateLimited(
+          env.AUTH_RATE_LIMIT,
+          `${prefix}/verify-resend:${candidate.memberId}`,
+          { failClosed: rateLimitFailClosed },
+        );
+        if (!limited) {
+          const resent = await resendPendingOAuthVerification(env.DB, {
+            memberId: candidate.memberId,
+            provider,
+            subject: profile.subject,
+            cooldownSeconds: verifyResendCooldownSeconds,
+            tokenTtlSeconds: tokenTtl,
+            now,
+          });
+          if (resent.resent) {
+            const dispatch: AuthEmailDispatch = {
+              purpose: "verify_email",
+              email: resent.email,
+              memberId: resent.memberId,
+              displayName: resent.displayName,
+              token: resent.token,
+              expiresAt: resent.expiresAt,
+            };
+            const promise = Promise.resolve()
+              .then(() => options.onSendAuthEmail!(dispatch))
+              .catch(() => {});
+            if (ctx) {
+              ctx.waitUntil(promise);
+            } else {
+              await promise;
+            }
+            const params = new URLSearchParams({
+              oauth_error: "verify_existing_account",
+              provider,
+              verification_resent: "1",
+            });
+            if (safeNext) params.set("next", safeNext);
+            return redirectWithCookies(`${loginPath}?${params.toString()}`, 303, [clearState]);
+          }
+        }
+      }
       return oauthErrorRedirect(provider, resolved.code, intent, [clearState], safeNext);
     }
 
@@ -595,6 +649,7 @@ export function createOAuthHandlers(options: OAuthHandlerOptions = {}) {
 
     const unlinked = await unlinkOAuthIdentity(env.DB, member.id, identityId, {
       allowPasskeyAsFallback: options.allowPasskeyAsFallback,
+      allowEmailMagicLinkFallback: options.allowEmailMagicLinkFallback,
     });
     if (!unlinked.ok) {
       return jsonResponse(

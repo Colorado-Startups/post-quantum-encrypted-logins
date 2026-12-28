@@ -51,12 +51,16 @@ export {
   consumeWebAuthnChallenge,
   createWebAuthnChallenge,
   deletePasskey,
+  deletePasskeyWithLockoutGuard,
   getPasskeyById,
   listMemberPasskeys,
   savePasskey,
+  toSafePasskey,
   updatePasskeySignCountAtomic,
+  type DeletePasskeyLockoutOptions,
   type MfaD1Table,
   type PasskeyRow,
+  type SafePasskey,
   type WebAuthnChallengeRow,
 } from "./store.js";
 

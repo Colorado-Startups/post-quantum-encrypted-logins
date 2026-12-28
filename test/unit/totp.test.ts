@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { generateMlKem768KeyPair } from "../../packages/core/pq-crypto.js";
+import {
+  generateMlDsa65KeyPair,
+  generateMlKem768KeyPair,
+  signTokenV1Hmac,
+  signTokenV2,
+} from "../../packages/core/pq-crypto.js";
 import {
   base32Decode,
   base32Encode,
@@ -8,9 +13,12 @@ import {
   generateRecoveryCodes,
   generateTotpCode,
   hashRecoveryCode,
+  issueStepUpToken,
   rotateEncryptedTotp,
   verifyEncryptedTotp,
+  verifyStepUpToken,
 } from "../../packages/totp/index.js";
+import { COSE_ALG_ES256, COSE_ALG_ML_DSA_65, toSafePasskey } from "../../packages/webauthn/index.js";
 
 const RFC6238_SECRET_ASCII = new TextEncoder().encode("12345678901234567890");
 
@@ -106,5 +114,176 @@ describe("PQ-4 TOTP, ML-KEM-768 envelope, and recovery codes (node)", () => {
     const hB = await hashRecoveryCode("member-b", codes[0]!, "pepper-1");
     expect(hA).toBe(hANoDash);
     expect(hA).not.toBe(hB);
+  });
+
+  it("issues and verifies session-bound ML-DSA-65 step-up tokens and rejects invalid bindings or cross-protocol tokens", async () => {
+    const signing = await generateMlDsa65KeyPair(true);
+    const keyring = {
+      mlDsa65Keys: [{ kid: "su-v2", publicKey: signing.publicKey }],
+      hmacV1Keys: [{ kid: "su-v1", secret: "legacy-hmac-secret" }],
+    };
+    const nowSeconds = 1_700_000_000;
+
+    const issued = await issueStepUpToken(
+      {
+        memberId: "member-1",
+        sessionTokenHash: "session-hash-1",
+        method: "totp",
+      },
+      { kid: "su-v2", privateKey: signing.privateKey },
+      { ttlSeconds: 300, nowSeconds },
+    );
+    expect(issued.token.startsWith("v2.su-v2.")).toBe(true);
+
+    // Valid round-trip
+    const ok = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      maxAgeSeconds: 300,
+      nowSeconds: nowSeconds + 60,
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.claims.method).toBe("totp");
+      expect(ok.claims.purpose).toBe("step_up");
+    }
+
+    // Wrong member
+    const wrongMember = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-2",
+      expectedSessionTokenHash: "session-hash-1",
+      nowSeconds: nowSeconds + 60,
+    });
+    expect(wrongMember.ok).toBe(false);
+    if (!wrongMember.ok) expect(wrongMember.code).toBe("STEP_UP_INVALID");
+
+    // Wrong session hash
+    const wrongSession = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-other",
+      nowSeconds: nowSeconds + 60,
+    });
+    expect(wrongSession.ok).toBe(false);
+    if (!wrongSession.ok) expect(wrongSession.code).toBe("STEP_UP_INVALID");
+
+    // Expired
+    const expired = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      nowSeconds: nowSeconds + 400,
+    });
+    expect(expired.ok).toBe(false);
+    if (!expired.ok) expect(expired.code).toBe("STEP_UP_EXPIRED");
+
+    // Lifetime exceeds maxAgeSeconds
+    const tooLong = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      maxAgeSeconds: 120,
+      nowSeconds: nowSeconds + 10,
+    });
+    expect(tooLong.ok).toBe(false);
+    if (!tooLong.ok) expect(tooLong.code).toBe("STEP_UP_INVALID");
+
+    // Disallowed method
+    const wrongMethod = await verifyStepUpToken(issued.token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      allowedMethods: ["passkey"],
+      nowSeconds: nowSeconds + 10,
+    });
+    expect(wrongMethod.ok).toBe(false);
+    if (!wrongMethod.ok) expect(wrongMethod.code).toBe("STEP_UP_METHOD_NOT_ALLOWED");
+
+    // Cross-protocol federation v2 token (wrong purpose) must be rejected
+    const fedToken = await signTokenV2(
+      {
+        sub: "member-1",
+        sid: "session-hash-1",
+        method: "totp",
+        jti: "fed-jti-1",
+        emailVerified: true,
+      },
+      { kid: "su-v2", privateKey: signing.privateKey },
+      { nowSeconds, ttlSeconds: 300 },
+    );
+    const crossProtocol = await verifyStepUpToken(fedToken, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      nowSeconds: nowSeconds + 10,
+    });
+    expect(crossProtocol.ok).toBe(false);
+    if (!crossProtocol.ok) expect(crossProtocol.code).toBe("STEP_UP_INVALID");
+
+    // Legacy v1 HMAC token is rejected by default
+    const v1Token = await signTokenV1Hmac(
+      {
+        purpose: "step_up",
+        sub: "member-1",
+        sid: "session-hash-1",
+        method: "totp",
+        jti: "v1-jti-1",
+      },
+      { kid: "su-v1", secret: "legacy-hmac-secret" },
+      { nowSeconds, ttlSeconds: 300 },
+    );
+    const v1Rejected = await verifyStepUpToken(v1Token, keyring, {
+      expectedMemberId: "member-1",
+      expectedSessionTokenHash: "session-hash-1",
+      nowSeconds: nowSeconds + 10,
+    });
+    expect(v1Rejected.ok).toBe(false);
+    if (!v1Rejected.ok) expect(v1Rejected.code).toBe("STEP_UP_INVALID");
+  });
+
+  it("maps passkey rows via toSafePasskey without leaking public_key_cose", () => {
+    const pq = toSafePasskey({
+      credential_id: "cred-pq-1",
+      member_id: "member-1",
+      cose_alg: COSE_ALG_ML_DSA_65,
+      public_key_cose: "TOP-SECRET-COSE-MATERIAL",
+      sign_count: 5,
+      aaguid: "00000000-0000-0000-0000-000000000000",
+      transports: '["internal","hybrid"]',
+      backup_eligible: 1,
+      backup_state: 0,
+      nickname: "MacBook PQ",
+      created_at: "2026-12-28T00:00:00.000Z",
+      updated_at: "2026-12-28T00:00:00.000Z",
+      last_used_at: null,
+    });
+    expect(pq).toEqual({
+      credential_id: "cred-pq-1",
+      cose_alg: COSE_ALG_ML_DSA_65,
+      post_quantum: true,
+      aaguid: "00000000-0000-0000-0000-000000000000",
+      transports: ["internal", "hybrid"],
+      backup_eligible: true,
+      backup_state: false,
+      nickname: "MacBook PQ",
+      created_at: "2026-12-28T00:00:00.000Z",
+      updated_at: "2026-12-28T00:00:00.000Z",
+      last_used_at: null,
+    });
+    expect("public_key_cose" in pq).toBe(false);
+
+    const malformed = toSafePasskey({
+      credential_id: "cred-es-1",
+      member_id: "member-1",
+      cose_alg: COSE_ALG_ES256,
+      public_key_cose: "COSE-ES256",
+      sign_count: 0,
+      aaguid: null,
+      transports: "{not-json",
+      backup_eligible: 0,
+      backup_state: 1,
+      nickname: null,
+      created_at: "2026-12-28T00:00:00.000Z",
+      updated_at: "2026-12-28T00:00:00.000Z",
+      last_used_at: "2026-12-28T01:00:00.000Z",
+    });
+    expect(malformed.post_quantum).toBe(false);
+    expect(malformed.transports).toEqual([]);
+    expect(malformed.backup_state).toBe(true);
   });
 });

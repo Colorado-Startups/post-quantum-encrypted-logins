@@ -71,6 +71,28 @@ export {
 
 export { createD1AuthHandlers } from "./handlers.js";
 
+export {
+  DEFAULT_STEP_UP_CLOCK_SKEW_SECONDS,
+  DEFAULT_STEP_UP_MAX_AGE_SECONDS,
+  MAX_STEP_UP_MAX_AGE_SECONDS,
+  MIN_STEP_UP_MAX_AGE_SECONDS,
+  STEP_UP_HEADER,
+  STEP_UP_METHODS,
+  STEP_UP_TOKEN_PURPOSE,
+  issueStepUpToken,
+  requireStepUp,
+  verifyStepUpToken,
+  type IssueStepUpTokenInput,
+  type IssueStepUpTokenOptions,
+  type RequireStepUpOptions,
+  type RequireStepUpResult,
+  type StepUpErrorCode,
+  type StepUpMethod,
+  type StepUpTokenClaims,
+  type VerifyStepUpTokenOptions,
+  type VerifyStepUpTokenResult,
+} from "./step-up.js";
+
 export type {
   AuthEmailDispatch,
   AuthTokenPurpose,

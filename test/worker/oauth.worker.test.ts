@@ -1102,4 +1102,333 @@ describe("OAuth 2.0 / OIDC D1 handlers (workerd)", () => {
     await Promise.all(waited);
     expect(deferredResolved).toBe(true);
   });
+
+  it("gates email_verified_at fallback in unlinkOAuthIdentity behind allowEmailMagicLinkFallback (#18)", async () => {
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      GITHUB_OAUTH_CLIENT_ID: "gh-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "gh-sec",
+    };
+    const memberId = "m-oauth-18";
+    const nowIso = "2026-12-28T00:00:00.000Z";
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO community_members (id, email, password_hash, email_verified_at, created_at, updated_at)
+         VALUES (?, 'oauth18@example.org', NULL, ?, ?, ?)`,
+      ).bind(memberId, nowIso, nowIso, nowIso),
+      env.DB.prepare(
+        `INSERT INTO member_oauth_identities (id, member_id, provider, provider_subject, email_verified, created_at, updated_at)
+         VALUES ('id-18-a', ?, 'github', 'sub-18-a', 1, ?, ?)`,
+      ).bind(memberId, nowIso, nowIso),
+    ]);
+    const session = await createMemberSession(env.DB, memberId);
+    const cookie = `cs_session=${session.token}`;
+    const unlinkReq = (id: string) =>
+      new Request(`${ORIGIN}/api/account/oauth/unlink`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: cookie,
+        },
+        body: JSON.stringify({ identity_id: id }),
+      });
+
+    const strictHandlers = createOAuthHandlers({
+      allowEmailMagicLinkFallback: false,
+      allowPasskeyAsFallback: false,
+    });
+    const strictWithPasskey = createOAuthHandlers({
+      allowEmailMagicLinkFallback: false,
+      allowPasskeyAsFallback: true,
+    });
+    const defaultHandlers = createOAuthHandlers();
+
+    // 1. allowEmailMagicLinkFallback: false blocks unlinking sole OAuth identity even with verified email
+    const blocked = await strictHandlers.handleUnlink(unlinkReq("id-18-a"), oauthEnv);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({ error: "last_login_method" });
+
+    // 2. Passkey allows unlink only when allowPasskeyAsFallback: true
+    await env.DB.prepare(
+      `INSERT INTO member_passkeys (credential_id, member_id, cose_alg, public_key_cose, sign_count, backup_eligible, backup_state, created_at, updated_at)
+       VALUES ('pk-18', ?, -49, 'cose', 0, 0, 0, ?, ?)`,
+    )
+      .bind(memberId, nowIso, nowIso)
+      .run();
+    expect((await strictHandlers.handleUnlink(unlinkReq("id-18-a"), oauthEnv)).status).toBe(409);
+    expect((await strictWithPasskey.handleUnlink(unlinkReq("id-18-a"), oauthEnv)).status).toBe(200);
+
+    // 3. Re-add identity without passkey: password allows unlink even when allowEmailMagicLinkFallback: false
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM member_passkeys WHERE member_id = ?").bind(memberId),
+      env.DB.prepare(
+        `INSERT INTO member_oauth_identities (id, member_id, provider, provider_subject, email_verified, created_at, updated_at)
+         VALUES ('id-18-b', ?, 'github', 'sub-18-b', 1, ?, ?)`,
+      ).bind(memberId, nowIso, nowIso),
+      env.DB.prepare("UPDATE community_members SET password_hash = 'pw' WHERE id = ?").bind(memberId),
+    ]);
+    expect((await strictHandlers.handleUnlink(unlinkReq("id-18-b"), oauthEnv)).status).toBe(200);
+
+    // 4. Two OAuth identities without password/passkey: first unlink 200, second 409
+    await env.DB.batch([
+      env.DB.prepare("UPDATE community_members SET password_hash = NULL WHERE id = ?").bind(memberId),
+      env.DB.prepare(
+        `INSERT INTO member_oauth_identities (id, member_id, provider, provider_subject, email_verified, created_at, updated_at)
+         VALUES ('id-18-c', ?, 'github', 'sub-18-c', 1, ?, ?)`,
+      ).bind(memberId, nowIso, nowIso),
+      env.DB.prepare(
+        `INSERT INTO member_oauth_identities (id, member_id, provider, provider_subject, email_verified, created_at, updated_at)
+         VALUES ('id-18-d', ?, 'google', 'sub-18-d', 1, ?, ?)`,
+      ).bind(memberId, nowIso, nowIso),
+    ]);
+    expect((await strictHandlers.handleUnlink(unlinkReq("id-18-c"), oauthEnv)).status).toBe(200);
+    expect((await strictHandlers.handleUnlink(unlinkReq("id-18-d"), oauthEnv)).status).toBe(409);
+
+    // 5. Default allowEmailMagicLinkFallback: true preserves backward compatibility
+    expect((await defaultHandlers.handleUnlink(unlinkReq("id-18-d"), oauthEnv)).status).toBe(200);
+  });
+
+  it("rate-limits verify_email resend on repeated pending OAuth callback (#34)", async () => {
+    let nowMs = Date.parse("2026-12-28T12:00:00Z");
+    const now = () => new Date(nowMs);
+    const sent: AuthEmailDispatch[] = [];
+    let profileEmail: string | undefined;
+    let currentSub = "x-resend-1";
+
+    const oauthEnv: OAuthEnv = {
+      DB: env.DB,
+      PASSWORD_PEPPER: TEST_PEPPER,
+      OAUTH_STATE_SECRET: TEST_STATE_SECRET,
+      X_OAUTH_CLIENT_ID: "x-id",
+      X_OAUTH_CLIENT_SECRET: "x-sec",
+    };
+    const fetchImpl: FetchLike = async (url) => {
+      if (url === PROVIDER_CONFIGS.x.tokenUrl) {
+        return new Response(JSON.stringify({ access_token: "ephemeral-x" }));
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            id: currentSub,
+            name: "Pending User",
+            username: "pendinguser",
+            ...(profileEmail ? { email: profileEmail } : {}),
+          },
+        }),
+      );
+    };
+
+    const handlers = createOAuthHandlers({
+      now,
+      fetchImpl,
+      verifyResendCooldownSeconds: 300,
+      onSendAuthEmail: async (d) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        sent.push(d);
+      },
+    });
+    const d1Auth = createD1AuthHandlers({
+      now,
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+
+    async function runCallback(
+      h: ReturnType<typeof createOAuthHandlers>,
+      callbackEnv: OAuthEnv,
+      ctx?: { waitUntil: (p: Promise<unknown>) => void },
+    ) {
+      const start = await h.handleStart("x", new Request(`${ORIGIN}/api/auth/oauth/x/start`), oauthEnv);
+      const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+      return await h.handleCallback(
+        "x",
+        new Request(`${ORIGIN}/api/auth/oauth/x/callback?code=c1&state=${encodeURIComponent(state)}`, {
+          headers: { Cookie: getSetCookiePair(start, OAUTH_STATE_COOKIE) },
+        }),
+        callbackEnv,
+        ctx,
+      );
+    }
+
+    // Complete pending X OAuth signup
+    const cbInit = await runCallback(handlers, oauthEnv);
+    const pendingCookie = getSetCookiePair(cbInit, OAUTH_PENDING_COOKIE);
+    const complete = await handlers.handleComplete(
+      new Request(`${ORIGIN}/api/auth/oauth/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: pendingCookie,
+        },
+        body: JSON.stringify({
+          email: "stored-pending@example.org",
+          consent_terms: true,
+          consent_privacy: true,
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(complete.status).toBe(201);
+    expect(sent).toHaveLength(1);
+    const originalToken = sent[0]!.token;
+
+    // 1. Repeat callback within cooldown (t + 60s): NO resend, original token intact
+    nowMs += 60_000;
+    const withinCooldown = await runCallback(handlers, oauthEnv);
+    expect(withinCooldown.status).toBe(303);
+    expect(withinCooldown.headers.get("Location")).toContain("oauth_error=verify_existing_account");
+    expect(withinCooldown.headers.get("Location")).not.toContain("verification_resent=1");
+    expect(withinCooldown.headers.getSetCookie().every((c) => !c.startsWith("cs_session="))).toBe(true);
+    expect(sent).toHaveLength(1);
+
+    // 2. Per-member AUTH_RATE_LIMIT blocks resend even after cooldown
+    nowMs += 3_601_000;
+    const resendBlockedLimiter = {
+      async limit({ key }: { key: string }) {
+        return { success: !key.includes("/verify-resend:") };
+      },
+    };
+    const rlBlocked = await runCallback(handlers, { ...oauthEnv, AUTH_RATE_LIMIT: resendBlockedLimiter });
+    expect(rlBlocked.status).toBe(303);
+    expect(rlBlocked.headers.get("Location")).toContain("oauth_error=verify_existing_account");
+    expect(rlBlocked.headers.get("Location")).not.toContain("verification_resent=1");
+    expect(sent).toHaveLength(1);
+
+    // 3. Omitting onSendAuthEmail does not insert a token or claim verification_resent=1
+    const noEmailHandlers = createOAuthHandlers({ now, fetchImpl, verifyResendCooldownSeconds: 300 });
+    const noEmailRes = await runCallback(noEmailHandlers, oauthEnv);
+    expect(noEmailRes.headers.get("Location")).not.toContain("verification_resent=1");
+    expect(sent).toHaveLength(1);
+
+    // 4. Repeat callback after cooldown/expiry WITH provider returning a different email:
+    //    resends ONLY to stored pending email, awaits async sender when ctx omitted, invalidates old token.
+    profileEmail = "attacker-other@example.org";
+    const resentRes = await runCallback(handlers, oauthEnv);
+    expect(resentRes.status).toBe(303);
+    expect(resentRes.headers.get("Location")).toContain("oauth_error=verify_existing_account");
+    expect(resentRes.headers.get("Location")).toContain("verification_resent=1");
+    expect(resentRes.headers.getSetCookie().every((c) => !c.startsWith("cs_session="))).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.purpose).toBe("verify_email");
+    expect(sent[1]!.email).toBe("stored-pending@example.org");
+    const resentToken = sent[1]!.token;
+    expect(resentToken).not.toBe(originalToken);
+
+    // Old token invalidated; new token verifies account and issues session
+    expect(
+      (
+        await d1Auth.handleVerify(
+          new Request(`${ORIGIN}/api/auth/verify`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: ORIGIN,
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: JSON.stringify({ token: originalToken, purpose: "verify_email" }),
+          }),
+          oauthEnv,
+        )
+      ).status,
+    ).toBe(400);
+
+    // Test ctx.waitUntil path on another resend after cooldown
+    nowMs += 301_000;
+    const waited: Promise<unknown>[] = [];
+    const ctxRes = await runCallback(handlers, oauthEnv, {
+      waitUntil: (p) => {
+        waited.push(p);
+      },
+    });
+    expect(ctxRes.headers.get("Location")).toContain("verification_resent=1");
+    expect(waited).toHaveLength(1);
+    await Promise.all(waited);
+    expect(sent).toHaveLength(3);
+    const latestToken = sent[2]!.token;
+
+    // Claiming unverified account via magic_login AFTER resend still purges resent verify_email token & OAuth link
+    await d1Auth.handleLogin(
+      new Request(`${ORIGIN}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "stored-pending@example.org", mode: "magic" }),
+      }),
+      oauthEnv,
+    );
+    const magicToken = sent[3]!.token;
+    const claimRes = await d1Auth.handleVerify(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ token: magicToken, purpose: "magic_login" }),
+      }),
+      oauthEnv,
+    );
+    expect(claimRes.status).toBe(200);
+    expect(
+      (
+        await d1Auth.handleVerify(
+          new Request(`${ORIGIN}/api/auth/verify`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: ORIGIN,
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: JSON.stringify({ token: latestToken, purpose: "verify_email" }),
+          }),
+          oauthEnv,
+        )
+      ).status,
+    ).toBe(400);
+    const purgedLink = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM member_oauth_identities WHERE provider_subject = ?",
+    )
+      .bind("x-resend-1")
+      .first<{ cnt: number }>();
+    expect(purgedLink?.cnt).toBe(0);
+
+    // Unverified email-join account (Step 3, no existing OAuth link) triggers zero resend
+    await d1Auth.handleJoin(
+      new Request(`${ORIGIN}/api/auth/join`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ email: "email-join-unverified@example.org" }),
+      }),
+      oauthEnv,
+    );
+    const sentBeforeJoinCheck = sent.length;
+    const step3Res = await resolveOAuthCallbackIdentity(env.DB, {
+      profile: {
+        provider: "x",
+        subject: "x-no-link",
+        username: "nolink",
+        displayName: "No Link",
+        email: "email-join-unverified@example.org",
+        emailVerified: true,
+      },
+      intent: "login",
+      now: now(),
+    });
+    expect(step3Res).toEqual({ outcome: "error", code: "verify_existing_account" });
+    expect(sent.length).toBe(sentBeforeJoinCheck);
+  });
 });
