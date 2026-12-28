@@ -1,7 +1,13 @@
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { createD1AuthHandlers, type AuthEmailDispatch, type D1AuthEnv } from "../../packages/cloudflare-d1/index.js";
+import {
+  createD1AuthHandlers,
+  STEP_UP_HEADER,
+  type AuthEmailDispatch,
+  type D1AuthEnv,
+} from "../../packages/cloudflare-d1/index.js";
+import { generateMlDsa65KeyPair } from "../../packages/core/pq-crypto.js";
 import { COSE_ALG_ES256, COSE_ALG_ML_DSA_65, createWebAuthnHandlers } from "../../packages/webauthn/index.js";
 import { defineWebAuthnSuite, generateFixtureAuthenticator } from "../shared/webauthn-suite.js";
 
@@ -35,6 +41,9 @@ function getCookie(res: Response, name: string): string {
 describe("WebAuthn L3 D1 handlers (workerd)", () => {
   beforeEach(async () => {
     await env.DB.batch([
+      env.DB.prepare("DELETE FROM member_recovery_codes"),
+      env.DB.prepare("DELETE FROM member_totp_factors"),
+      env.DB.prepare("DELETE FROM member_oauth_identities"),
       env.DB.prepare("DELETE FROM member_passkeys"),
       env.DB.prepare("DELETE FROM member_webauthn_challenges"),
       env.DB.prepare("DELETE FROM member_sessions"),
@@ -349,5 +358,240 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
       authEnv,
     );
     expect(okAuth.status).toBe(200);
+  });
+
+  it("lists safe passkey metadata without COSE keys and enforces step-up and atomic last-factor lockout on DELETE", async () => {
+    const dsa = await generateMlDsa65KeyPair(true);
+    let nowSec = 1_700_000_000;
+    const now = () => new Date(nowSec * 1000);
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({
+      now,
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const baseOpts = {
+      rpId: RP_ID,
+      rpName: "Test RP",
+      expectedOrigin: ORIGIN,
+      stepUpSigningKey: { kid: "su-v2", privateKey: dsa.privateKey },
+      stepUpVerifyKeyring: { mlDsa65Keys: [{ kid: "su-v2", publicKey: dsa.publicKey }] },
+      now,
+    };
+    const strictHandlers = createWebAuthnHandlers({
+      ...baseOpts,
+      allowEmailMagicLinkFallback: false,
+      allowOAuthAsFallback: false,
+      allowTotpAsFallback: false,
+    });
+    const defaultHandlers = createWebAuthnHandlers(baseOpts);
+    const oauthAllowedHandlers = createWebAuthnHandlers({
+      ...baseOpts,
+      allowEmailMagicLinkFallback: false,
+      allowOAuthAsFallback: true,
+      allowTotpAsFallback: false,
+    });
+    const totpAllowedHandlers = createWebAuthnHandlers({
+      ...baseOpts,
+      allowEmailMagicLinkFallback: false,
+      allowOAuthAsFallback: false,
+      allowTotpAsFallback: true,
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    // Create owner + other member
+    await authHandlers.handleJoin(post("/api/auth/join", { email: "list@example.org" }), authEnv);
+    const ownerVerify = await authHandlers.handleVerify(
+      post("/api/auth/verify", { token: sent[0]!.token }),
+      authEnv,
+    );
+    const ownerCookie = getCookie(ownerVerify, "cs_session");
+    const ownerId = ((await ownerVerify.json()) as { member: { id: string } }).member.id;
+
+    await authHandlers.handleJoin(post("/api/auth/join", { email: "stranger@example.org" }), authEnv);
+    const strangerCookie = getCookie(
+      await authHandlers.handleVerify(post("/api/auth/verify", { token: sent[1]!.token }), authEnv),
+      "cs_session",
+    );
+
+    // Helper to register a passkey
+    async function registerKey(cookie: string, nickname: string) {
+      const regOpts = (
+        (await (
+          await strictHandlers.handleRegisterOptions(
+            post("/api/auth/passkey/register/options", {}, cookie),
+            authEnv,
+          )
+        ).json()) as { options: { challenge: string } }
+      ).options;
+      const auth = await generateFixtureAuthenticator(COSE_ALG_ML_DSA_65);
+      const regPayload = await auth.buildRegistrationResponse(regOpts.challenge);
+      const res = await strictHandlers.handleRegisterVerify(
+        post("/api/auth/passkey/register/verify", { challenge: regOpts.challenge, response: regPayload, nickname }, cookie),
+        authEnv,
+      );
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as { credential_id: string };
+      return { auth, credentialId: body.credential_id };
+    }
+
+    const key1 = await registerKey(ownerCookie, "Key One");
+    const key2 = await registerKey(ownerCookie, "Key Two");
+
+    // GET /list: 401 unauth, 200 safe metadata without public_key_cose
+    expect(
+      (await strictHandlers.handleListPasskeys(new Request(`${ORIGIN}/api/auth/passkey/list`), authEnv))
+        .status,
+    ).toBe(401);
+    const listRes = await strictHandlers.handleListPasskeys(
+      new Request(`${ORIGIN}/api/auth/passkey/list`, { headers: { Cookie: ownerCookie } }),
+      authEnv,
+    );
+    expect(listRes.status).toBe(200);
+    const rawList = await listRes.text();
+    expect(rawList).not.toContain("public_key_cose");
+    const listBody = JSON.parse(rawList) as { passkeys: Array<{ credential_id: string; post_quantum: boolean }> };
+    expect(listBody.passkeys).toHaveLength(2);
+    expect(listBody.passkeys.every((k) => k.post_quantum)).toBe(true);
+
+    // Authenticate with key1 to obtain passkey-based step_up_token
+    const authOpts = (
+      (await (
+        await strictHandlers.handleAuthenticateOptions(post("/api/auth/passkey/authenticate/options", {}), authEnv)
+      ).json()) as { options: { challenge: string } }
+    ).options;
+    const assertion = await key1.auth.buildAssertionResponse(authOpts.challenge, 2);
+    const authRes = await strictHandlers.handleAuthenticateVerify(
+      post("/api/auth/passkey/authenticate/verify", { challenge: authOpts.challenge, response: assertion }),
+      authEnv,
+    );
+    expect(authRes.status).toBe(200);
+    const passkeySession = getCookie(authRes, "cs_session");
+    const stepUpToken = ((await authRes.json()) as { step_up_token: string }).step_up_token;
+    expect(stepUpToken.startsWith("v2.su-v2.")).toBe(true);
+
+    const delReq = (credId: string, cookie?: string, token?: string, crossSite = false) =>
+      new Request(`${ORIGIN}/api/auth/passkey/${encodeURIComponent(credId)}`, {
+        method: "DELETE",
+        headers: {
+          Origin: crossSite ? "https://evil.example.org" : ORIGIN,
+          "Sec-Fetch-Site": crossSite ? "cross-site" : "same-origin",
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(token ? { [STEP_UP_HEADER]: token } : {}),
+        },
+      });
+
+    // CSRF 403, unauth 401, missing step-up 403, cross-member 404
+    expect((await strictHandlers.handleDeletePasskey(delReq(key1.credentialId, passkeySession, stepUpToken, true), authEnv)).status).toBe(403);
+    expect((await strictHandlers.handleDeletePasskey(delReq(key1.credentialId), authEnv)).status).toBe(401);
+    expect((await strictHandlers.handleDeletePasskey(delReq(key1.credentialId, passkeySession), authEnv)).status).toBe(403);
+    expect((await strictHandlers.handleDeletePasskey(delReq("nonexistent", passkeySession, stepUpToken), authEnv)).status).toBe(404);
+    expect((await strictHandlers.handleDeletePasskey(delReq(key1.credentialId, strangerCookie, stepUpToken), authEnv)).status).toBe(403);
+
+    // Concurrent deletes of two remaining passkeys: exactly one 200 and one 409
+    const [r1, r2] = await Promise.all([
+      strictHandlers.handleDeletePasskey(delReq(key1.credentialId, passkeySession, stepUpToken), authEnv),
+      strictHandlers.handleDeletePasskey(delReq(key2.credentialId, passkeySession, stepUpToken), authEnv),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const afterRace = (
+      (await (
+        await strictHandlers.handleListPasskeys(
+          new Request(`${ORIGIN}/api/auth/passkey/list`, { headers: { Cookie: passkeySession } }),
+          authEnv,
+        )
+      ).json()) as { passkeys: Array<{ credential_id: string }> }
+    ).passkeys;
+    expect(afterRace).toHaveLength(1);
+    const survivorId = afterRace[0]!.credential_id;
+
+    // Last passkey with allowEmailMagicLinkFallback: false -> 409
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(survivorId, passkeySession, stepUpToken), authEnv)).status,
+    ).toBe(409);
+
+    // Verified TOTP: blocked when allowTotpAsFallback: false, allowed when true
+    await env.DB.prepare(
+      `INSERT INTO member_totp_factors (member_id, encrypted_secret, verified_at, created_at, updated_at)
+       VALUES (?, 'pqe1.dummy', ?, ?, ?)`,
+    )
+      .bind(ownerId, now().toISOString(), now().toISOString(), now().toISOString())
+      .run();
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(survivorId, passkeySession, stepUpToken), authEnv)).status,
+    ).toBe(409);
+    const totpOk = await totpAllowedHandlers.handleDeletePasskey(
+      delReq(survivorId, passkeySession, stepUpToken),
+      authEnv,
+    );
+    expect(totpOk.status).toBe(200);
+
+    // Re-register passkey and test OAuth, password, and email-magic-link fallback matrices
+    await env.DB.prepare("DELETE FROM member_totp_factors WHERE member_id = ?").bind(ownerId).run();
+    const key3 = await registerKey(passkeySession, "Key Three");
+    await env.DB.prepare(
+      `INSERT INTO member_oauth_identities (id, member_id, provider, provider_subject, email_verified, created_at, updated_at)
+       VALUES ('oa-1', ?, 'github', 'gh-1', 1, ?, ?)`,
+    )
+      .bind(ownerId, now().toISOString(), now().toISOString())
+      .run();
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(key3.credentialId, passkeySession, stepUpToken), authEnv)).status,
+    ).toBe(409);
+    expect(
+      (await oauthAllowedHandlers.handleDeletePasskey(delReq(key3.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(200);
+
+    // Password fallback allows deletion even when allowEmailMagicLinkFallback: false
+    await env.DB.prepare("DELETE FROM member_oauth_identities WHERE member_id = ?").bind(ownerId).run();
+    const key4 = await registerKey(passkeySession, "Key Four");
+    await env.DB.prepare("UPDATE community_members SET password_hash = ? WHERE id = ?")
+      .bind("pw-hash", ownerId)
+      .run();
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(key4.credentialId, passkeySession, stepUpToken), authEnv)).status,
+    ).toBe(200);
+
+    // Default allowEmailMagicLinkFallback: true allows deletion for verified-email member with no other factor
+    await env.DB.prepare("UPDATE community_members SET password_hash = NULL WHERE id = ?")
+      .bind(ownerId)
+      .run();
+    const key5 = await registerKey(passkeySession, "Key Five");
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(key5.credentialId, passkeySession, stepUpToken), authEnv)).status,
+    ).toBe(409);
+    expect(
+      (await defaultHandlers.handleDeletePasskey(delReq(key5.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(200);
+
+    // When requirePostQuantum is true, classical ES256 passkeys do not satisfy lockout backup checks.
+    const pqStrictHandlers = createWebAuthnHandlers({
+      ...baseOpts,
+      requirePostQuantum: true,
+      allowEmailMagicLinkFallback: false,
+      allowOAuthAsFallback: false,
+      allowTotpAsFallback: false,
+    });
+    const pqKey = await registerKey(passkeySession, "PQ Survivor");
+    await env.DB.prepare(
+      `INSERT INTO member_passkeys (credential_id, member_id, cose_alg, public_key_cose, sign_count, backup_eligible, backup_state, created_at, updated_at)
+       VALUES ('es256-legacy', ?, ?, 'cose-es256', 0, 0, 0, ?, ?)`,
+    )
+      .bind(ownerId, COSE_ALG_ES256, now().toISOString(), now().toISOString())
+      .run();
+    // Hybrid handler counts the ES256 passkey as a backup -> 200; PQ-only handler blocks -> 409.
+    expect(
+      (await pqStrictHandlers.handleDeletePasskey(delReq(pqKey.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(409);
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(pqKey.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(200);
   });
 });

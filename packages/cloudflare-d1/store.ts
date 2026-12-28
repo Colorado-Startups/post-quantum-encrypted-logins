@@ -86,7 +86,7 @@ export async function readSessionMember(
   const nowIso = (options?.now ?? new Date()).toISOString();
   const row = await db
     .prepare(
-      `SELECT m.*, s.token_hash AS token_hash, s.expires_at AS session_expires_at
+      `SELECT m.*, s.token_hash AS token_hash, s.created_at AS session_created_at, s.expires_at AS session_expires_at
        FROM member_sessions s
        INNER JOIN community_members m ON m.id = s.member_id
        WHERE s.token_hash = ? AND s.expires_at > ?`,

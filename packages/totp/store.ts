@@ -205,6 +205,128 @@ export async function rotateMemberTotpEnvelope(
   return { rotated: true, encryptedSecret: rotatedEnvelope };
 }
 
+export interface TotpLockoutFallbackOptions {
+  allowEmailMagicLinkFallback?: boolean | undefined;
+  allowPasskeyAsFallback?: boolean | undefined;
+  allowOAuthAsFallback?: boolean | undefined;
+}
+
+export async function confirmPendingMemberTotpWithRecoveryCodes(
+  db: D1LikeDatabase,
+  input: {
+    memberId: string;
+    code: string;
+    pepper: string;
+    keyring: readonly MlKem768DecryptionKey[];
+    recoveryCodeCount?: number | undefined;
+    timestampSeconds?: number | undefined;
+    window?: number | undefined;
+    now?: Date | undefined;
+  },
+): Promise<
+  | { confirmed: true; matchedStep: number; recoveryCodes: string[] }
+  | { confirmed: false; code: "not_enrolled" | "already_verified" | "invalid_code" }
+> {
+  const row = await db
+    .prepare("SELECT * FROM member_totp_factors WHERE member_id = ?")
+    .bind(input.memberId)
+    .first<TotpFactorRow>();
+  if (!row) return { confirmed: false, code: "not_enrolled" };
+  if (row.verified_at !== null) return { confirmed: false, code: "already_verified" };
+
+  const checked = await verifyEncryptedTotp({
+    memberId: input.memberId,
+    encryptedSecret: row.encrypted_secret,
+    code: input.code,
+    keyring: input.keyring,
+    algorithm: row.algorithm,
+    digits: row.digits,
+    period: row.period,
+    timestampSeconds: input.timestampSeconds,
+    window: input.window,
+    lastUsedStep: row.last_used_step,
+  });
+  if (!checked.valid || checked.matchedStep === null) {
+    return { confirmed: false, code: "invalid_code" };
+  }
+
+  // Generate and hash recovery codes BEFORE mutating D1 so hashing errors never
+  // mark the factor verified without issuing recovery codes.
+  const recoveryCodes = generateRecoveryCodes(input.recoveryCodeCount ?? 10);
+  const hashes = await Promise.all(
+    recoveryCodes.map((code) => hashRecoveryCode(input.memberId, code, input.pepper)),
+  );
+  const nowIso = (input.now ?? new Date()).toISOString();
+
+  // Single atomic batch: gate recovery-code replacement on the exact pending
+  // encrypted_secret, unverified state, and unused step, and update the factor
+  // last so concurrent re-enrollments or failures never activate an unchecked
+  // factor or leave TOTP verified without recovery codes.
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_recovery_codes
+         WHERE member_id = ?
+           AND EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ?
+               AND encrypted_secret = ?
+               AND verified_at IS NULL
+               AND (last_used_step IS NULL OR last_used_step < ?)
+           )`,
+      )
+      .bind(input.memberId, input.memberId, row.encrypted_secret, checked.matchedStep),
+    ...hashes.map((hash) =>
+      db
+        .prepare(
+          `INSERT INTO member_recovery_codes (id, member_id, code_hash, created_at)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ?
+               AND encrypted_secret = ?
+               AND verified_at IS NULL
+               AND (last_used_step IS NULL OR last_used_step < ?)
+           )`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          input.memberId,
+          hash,
+          nowIso,
+          input.memberId,
+          row.encrypted_secret,
+          checked.matchedStep,
+        ),
+    ),
+    db
+      .prepare(
+        `UPDATE member_totp_factors
+         SET verified_at = ?,
+             last_used_step = ?,
+             updated_at = ?
+         WHERE member_id = ?
+           AND encrypted_secret = ?
+           AND verified_at IS NULL
+           AND (last_used_step IS NULL OR last_used_step < ?)`,
+      )
+      .bind(
+        nowIso,
+        checked.matchedStep,
+        nowIso,
+        input.memberId,
+        row.encrypted_secret,
+        checked.matchedStep,
+      ),
+  ]);
+
+  if ((results[results.length - 1]?.meta.changes ?? 0) === 0) {
+    return { confirmed: false, code: "invalid_code" };
+  }
+
+  return { confirmed: true, matchedStep: checked.matchedStep, recoveryCodes };
+}
+
 export async function disableMemberTotp(
   db: D1LikeDatabase,
   memberId: string,
@@ -214,6 +336,71 @@ export async function disableMemberTotp(
     db.prepare("DELETE FROM member_recovery_codes WHERE member_id = ?").bind(memberId),
   ]);
   return (results[0]?.meta.changes ?? 0) > 0;
+}
+
+/**
+ * Disables a member's TOTP factor and deletes recovery codes with an atomic
+ * SQL lockout guard so a verified factor cannot be removed when no other
+ * allowed login method remains. Unverified pending enrollments may always be
+ * removed.
+ */
+export async function disableMemberTotpWithLockoutGuard(
+  db: D1LikeDatabase,
+  memberId: string,
+  opts?: TotpLockoutFallbackOptions,
+): Promise<{ ok: true } | { ok: false; code: "not_found" | "last_login_method" }> {
+  const existing = await db
+    .prepare("SELECT member_id FROM member_totp_factors WHERE member_id = ?")
+    .bind(memberId)
+    .first<{ member_id: string }>();
+  if (!existing) {
+    return { ok: false, code: "not_found" };
+  }
+
+  const allowEmailMagicLinkFallback = opts?.allowEmailMagicLinkFallback ?? true;
+  const allowPasskeyAsFallback = opts?.allowPasskeyAsFallback ?? true;
+  const allowOAuthAsFallback = opts?.allowOAuthAsFallback ?? true;
+
+  const fallbackClauses: string[] = [
+    allowEmailMagicLinkFallback
+      ? `EXISTS (SELECT 1 FROM community_members WHERE id = ? AND (password_hash IS NOT NULL OR email_verified_at IS NOT NULL))`
+      : `EXISTS (SELECT 1 FROM community_members WHERE id = ? AND password_hash IS NOT NULL)`,
+  ];
+  const deleteBindings: unknown[] = [memberId, memberId];
+
+  if (allowPasskeyAsFallback) {
+    fallbackClauses.push(`EXISTS (SELECT 1 FROM member_passkeys WHERE member_id = ?)`);
+    deleteBindings.push(memberId);
+  }
+
+  if (allowOAuthAsFallback) {
+    fallbackClauses.push(
+      `EXISTS (SELECT 1 FROM member_oauth_identities o INNER JOIN community_members m ON m.id = o.member_id WHERE o.member_id = ? AND m.email_verified_at IS NOT NULL)`,
+    );
+    deleteBindings.push(memberId);
+  }
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_totp_factors
+         WHERE member_id = ?
+           AND (verified_at IS NULL OR ${fallbackClauses.join(" OR ")})`,
+      )
+      .bind(...deleteBindings),
+    db
+      .prepare(
+        `DELETE FROM member_recovery_codes
+         WHERE member_id = ?
+           AND NOT EXISTS (SELECT 1 FROM member_totp_factors WHERE member_id = ?)`,
+      )
+      .bind(memberId, memberId),
+  ]);
+
+  if ((results[0]?.meta.changes ?? 0) === 0) {
+    return { ok: false, code: "last_login_method" };
+  }
+  return { ok: true };
 }
 
 export async function replaceMemberRecoveryCodes(
@@ -237,6 +424,52 @@ export async function replaceMemberRecoveryCodes(
         .bind(crypto.randomUUID(), memberId, hash, nowIso),
     ),
   ]);
+
+  return codes;
+}
+
+/**
+ * Atomically replaces recovery codes only while a verified TOTP factor exists,
+ * preventing races with `DELETE /` from leaving usable orphan recovery codes.
+ */
+export async function replaceVerifiedMemberRecoveryCodes(
+  db: D1LikeDatabase,
+  memberId: string,
+  pepper: string,
+  options?: { count?: number | undefined; now?: Date | undefined },
+): Promise<string[] | null> {
+  const codes = generateRecoveryCodes(options?.count ?? 10);
+  const nowIso = (options?.now ?? new Date()).toISOString();
+  const hashes = await Promise.all(codes.map((code) => hashRecoveryCode(memberId, code, pepper)));
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_recovery_codes
+         WHERE member_id = ?
+           AND EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ? AND verified_at IS NOT NULL
+           )`,
+      )
+      .bind(memberId, memberId),
+    ...hashes.map((hash) =>
+      db
+        .prepare(
+          `INSERT INTO member_recovery_codes (id, member_id, code_hash, created_at)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ? AND verified_at IS NOT NULL
+           )`,
+        )
+        .bind(crypto.randomUUID(), memberId, hash, nowIso, memberId),
+    ),
+  ]);
+
+  if ((results[1]?.meta.changes ?? 0) === 0) {
+    return null;
+  }
 
   return codes;
 }

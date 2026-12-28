@@ -9,16 +9,21 @@ import {
   buildSessionCookieHeaders,
   checkSameOriginCsrf,
   createMemberSession,
+  DEFAULT_STEP_UP_MAX_AGE_SECONDS,
   isRateLimited,
+  issueStepUpToken,
   jsonResponse,
   jsonWithCookies,
+  MAX_AUTH_JSON_BYTES,
   readJsonBodyCapped,
   readSessionMember,
+  requireStepUp,
   SESSION_TTL_SECONDS,
   toSafeMember,
   type D1AuthEnv,
   type MemberRow,
 } from "../cloudflare-d1/index.js";
+import type { DualVerifyKeyring, MlDsa65SigningKey } from "../core/pq-crypto.js";
 import { HOST_ONLY_COOKIES } from "../core/types.js";
 import {
   createAuthenticationOptions,
@@ -33,9 +38,11 @@ import {
   consumeWebAuthnChallenge,
   createWebAuthnChallenge,
   DEFAULT_CHALLENGE_TTL_SECONDS,
+  deletePasskeyWithLockoutGuard,
   getPasskeyById,
   listMemberPasskeys,
   savePasskey,
+  toSafePasskey,
   updatePasskeySignCountAtomic,
 } from "./store.js";
 
@@ -51,11 +58,55 @@ export interface WebAuthnHandlerOptions {
   sessionCookieName?: string | undefined;
   loggedInCookieName?: string | undefined;
   secureCookies?: boolean | undefined;
+  maxJsonBytes?: number | undefined;
+  rateLimitFailClosed?: boolean | undefined;
+  stepUpSigningKey?: MlDsa65SigningKey | undefined;
+  stepUpVerifyKeyring?: DualVerifyKeyring | undefined;
+  stepUpMaxAgeSeconds?: number | undefined;
+  allowFreshSessionForStepUp?: boolean | undefined;
+  allowEmailMagicLinkFallback?: boolean | undefined;
+  allowOAuthAsFallback?: boolean | undefined;
+  allowTotpAsFallback?: boolean | undefined;
   now?: (() => Date) | undefined;
 }
 
+const CONTROL_OR_WS_PATTERN = /[\s\u0000-\u001f\u007f]/;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseCredentialId(raw: string | undefined, request: Request, prefix: string): string | null {
+  let candidate: string;
+  if (raw !== undefined) {
+    candidate = raw;
+  } else {
+    let pathname: string;
+    try {
+      pathname = new URL(request.url).pathname;
+    } catch {
+      return null;
+    }
+    const base = `${prefix}/`;
+    if (!pathname.startsWith(base)) return null;
+    const segment = pathname.slice(base.length);
+    if (segment.includes("/")) return null;
+    try {
+      candidate = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+  }
+  if (
+    candidate.length === 0 ||
+    candidate.length > 512 ||
+    candidate.includes("/") ||
+    candidate.includes("\\") ||
+    CONTROL_OR_WS_PATTERN.test(candidate)
+  ) {
+    return null;
+  }
+  return candidate;
 }
 
 export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
@@ -65,11 +116,18 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
   const sessionCookieName = options.sessionCookieName ?? HOST_ONLY_COOKIES.session;
   const loggedInCookieName = options.loggedInCookieName ?? HOST_ONLY_COOKIES.loggedInHint;
   const secureCookies = options.secureCookies ?? true;
+  const maxJsonBytes = options.maxJsonBytes ?? MAX_AUTH_JSON_BYTES;
+  const rateLimitFailClosed = options.rateLimitFailClosed ?? false;
+  const stepUpMaxAgeSeconds = options.stepUpMaxAgeSeconds ?? DEFAULT_STEP_UP_MAX_AGE_SECONDS;
   const getNow = options.now ?? (() => new Date());
 
   async function guardMutation(request: Request, env: D1AuthEnv, suffix: string): Promise<Response | null> {
     if (!checkSameOriginCsrf(request)) return jsonResponse({ error: "forbidden" }, 403);
-    if (await isRateLimited(env.AUTH_RATE_LIMIT, buildRateLimitKey(request, `${prefix}${suffix}`))) {
+    if (
+      await isRateLimited(env.AUTH_RATE_LIMIT, buildRateLimitKey(request, `${prefix}${suffix}`), {
+        failClosed: rateLimitFailClosed,
+      })
+    ) {
       return jsonResponse({ error: "rate-limit" }, 429, { "Retry-After": "60" });
     }
     return null;
@@ -120,7 +178,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     });
     if (!member) return jsonResponse({ error: "unauthorized" }, 401);
 
-    const body = await readJsonBodyCapped(request);
+    const body = await readJsonBodyCapped(request, maxJsonBytes);
     if (!body.ok || !isPlainObject(body.data)) return jsonResponse({ error: "invalid" }, 400);
     const challenge = body.data["challenge"];
     const response = body.data["response"];
@@ -212,7 +270,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     const blocked = await guardMutation(request, env, "/authenticate/verify");
     if (blocked) return blocked;
 
-    const body = await readJsonBodyCapped(request);
+    const body = await readJsonBodyCapped(request, maxJsonBytes);
     if (!body.ok || !isPlainObject(body.data)) return jsonResponse({ error: "invalid" }, 400);
     const challenge = body.data["challenge"];
     const response = body.data["response"];
@@ -220,11 +278,12 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       return jsonResponse({ error: "invalid" }, 400);
     }
 
+    const now = getNow();
     const challengeRow = await consumeWebAuthnChallenge(
       env.DB,
       challenge,
       "authentication",
-      getNow(),
+      now,
       undefined,
       { rpId: options.rpId, expectedOrigin: options.expectedOrigin },
     );
@@ -264,7 +323,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       passkey.credential_id,
       verified.signCount,
       verified.backupState,
-      getNow(),
+      now,
     );
     if (!updated) return jsonResponse({ error: "SIGN_COUNT_REPLAY" }, 401);
 
@@ -273,9 +332,19 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       .first<MemberRow>();
     if (!member) return jsonResponse({ error: "invalid_credentials" }, 401);
 
-    const session = await createMemberSession(env.DB, member.id, getNow(), sessionTtl);
+    const session = await createMemberSession(env.DB, member.id, now, sessionTtl);
+    let stepUpFields: { step_up_token: string; step_up_expires_at: string } | undefined;
+    if (options.stepUpSigningKey) {
+      const issued = await issueStepUpToken(
+        { memberId: member.id, sessionTokenHash: session.tokenHash, method: "passkey" },
+        options.stepUpSigningKey,
+        { ttlSeconds: stepUpMaxAgeSeconds, now },
+      );
+      stepUpFields = { step_up_token: issued.token, step_up_expires_at: issued.expiresAt };
+    }
+
     return jsonWithCookies(
-      { ok: true, member: toSafeMember(member), cose_alg: passkey.cose_alg },
+      { ok: true, member: toSafeMember(member), cose_alg: passkey.cose_alg, ...(stepUpFields ?? {}) },
       200,
       buildSessionCookieHeaders(session.token, {
         sessionCookieName,
@@ -286,10 +355,58 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
     );
   }
 
+  async function handleListPasskeys(request: Request, env: D1AuthEnv): Promise<Response> {
+    const member = await readSessionMember(env.DB, request, {
+      now: getNow(),
+      cookieName: sessionCookieName,
+    });
+    if (!member) return jsonResponse({ error: "unauthorized" }, 401);
+
+    const rows = await listMemberPasskeys(env.DB, member.id);
+    return jsonResponse({ passkeys: rows.map(toSafePasskey) }, 200);
+  }
+
+  async function handleDeletePasskey(
+    request: Request,
+    env: D1AuthEnv,
+    credentialId?: string,
+  ): Promise<Response> {
+    const blocked = await guardMutation(request, env, "/delete");
+    if (blocked) return blocked;
+
+    const stepUp = await requireStepUp(request, env, {
+      keyring: options.stepUpVerifyKeyring,
+      maxAgeSeconds: stepUpMaxAgeSeconds,
+      allowFreshSession: options.allowFreshSessionForStepUp,
+      sessionCookieName,
+      now: getNow,
+    });
+    if (!stepUp.ok) return stepUp.response;
+
+    const resolvedId = parseCredentialId(credentialId, request, prefix);
+    if (!resolvedId) return jsonResponse({ error: "invalid" }, 400);
+
+    const deleted = await deletePasskeyWithLockoutGuard(env.DB, stepUp.member.id, resolvedId, {
+      allowEmailMagicLinkFallback: options.allowEmailMagicLinkFallback,
+      allowOAuthAsFallback: options.allowOAuthAsFallback,
+      allowTotpAsFallback: options.allowTotpAsFallback,
+      requirePostQuantum: options.requirePostQuantum,
+    });
+    if (!deleted.ok) {
+      return jsonResponse(
+        { error: deleted.code },
+        deleted.code === "not_found" ? 404 : 409,
+      );
+    }
+    return jsonResponse({ ok: true, deleted: deleted.deleted }, 200);
+  }
+
   return {
     handleRegisterOptions,
     handleRegisterVerify,
     handleAuthenticateOptions,
     handleAuthenticateVerify,
+    handleListPasskeys,
+    handleDeletePasskey,
   };
 }
