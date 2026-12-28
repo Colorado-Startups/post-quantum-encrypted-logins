@@ -14,9 +14,9 @@ import {
   type MlKem768DecryptionKey,
   type MlKem768Recipient,
 } from "../core/pq-crypto.js";
-import { rotateMemberTotpEnvelope } from "./store.js";
+import { rotateEncryptedTotp } from "./encrypted-totp.js";
 
-export const DEFAULT_TOTP_ROTATION_BATCH_SIZE = 50;
+export const DEFAULT_TOTP_ROTATION_BATCH_SIZE = 25;
 export const MAX_TOTP_ROTATION_BATCH_SIZE = 500;
 
 const KID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -35,7 +35,7 @@ export interface RotateTotpEnvelopeFailure {
 export interface RotateTotpEnvelopesBatchOptions {
   /** Target recipient public key and `kid` to re-wrap envelopes under. */
   newRecipient: MlKem768Recipient;
-  /** Rows processed per page (1..500). Defaults to 50. */
+  /** Rows processed per page (1..500). Defaults to 25 (fits Workers Free 50-query budget). */
   batchSize?: number | undefined;
   /** Optional cap on pages processed in a single invocation. */
   maxBatches?: number | undefined;
@@ -72,7 +72,7 @@ function assertValidKid(kid: string, label: string): void {
 /**
  * Re-encrypts `member_totp_factors` rows encrypted under older `ML-KEM-768`
  * `kid`s to `options.newRecipient` using cursor pagination and per-row
- * `rotateMemberTotpEnvelope` optimistic concurrency checks.
+ * `rotateEncryptedTotp` optimistic concurrency checks (`1` scan + `<= 1` update per row).
  *
  * Malformed envelopes, unknown source `kid`s, and per-row decryption/write
  * errors are isolated into `failures` with structured reason codes so healthy
@@ -188,13 +188,23 @@ export async function rotateTotpEnvelopesBatch(
       }
 
       try {
-        const result = await rotateMemberTotpEnvelope(db, {
+        // Rotate directly from the scanned ciphertext (1 scan + 1 conditional UPDATE per row)
+        // so batches fit cleanly inside Cloudflare D1's per-invocation query budget.
+        const rotatedEnvelope = await rotateEncryptedTotp({
           memberId: row.member_id,
+          encryptedSecret: row.encrypted_secret,
           keyring,
           newRecipient: options.newRecipient,
-          now: resolveNow(),
         });
-        if (result.rotated) {
+        const updateRes = await db
+          .prepare(
+            `UPDATE member_totp_factors
+             SET encrypted_secret = ?, updated_at = ?
+             WHERE member_id = ? AND encrypted_secret = ?`,
+          )
+          .bind(rotatedEnvelope, resolveNow().toISOString(), row.member_id, row.encrypted_secret)
+          .run();
+        if ((updateRes.meta.changes ?? 0) > 0) {
           rotated += 1;
         } else {
           skipped += 1;

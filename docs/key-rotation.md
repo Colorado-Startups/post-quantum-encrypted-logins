@@ -76,25 +76,24 @@ Re-wrap `member_totp_factors.encrypted_secret` without downtime using `rotateTot
 ```ts
 import { rotateTotpEnvelopesBatch } from "@colorado-startups/post-quantum-encrypted-logins/totp";
 
-let cursor: string | null = null;
-do {
-  const page = await rotateTotpEnvelopesBatch(env.DB, [kemV2Private, kemV1Private], {
-    newRecipient: { kid: "kem-v2", publicKey: kemV2Public },
-    fromKids: ["kem-v1"],
-    batchSize: 50,
-    maxBatches: 1,
-    cursor,
-  });
-  // Safe to log: contains only counters, cursor, and structured failure reasons.
-  console.log({
-    scanned: page.scanned,
-    rotated: page.rotated,
-    skipped: page.skipped,
-    failed: page.failed,
-    done: page.done,
-  });
-  cursor = page.nextCursor;
-} while (cursor !== null);
+// On Workers Free (50 D1 queries/invocation), run one page per request/alarm
+// and resume using `page.nextCursor`. Each page uses 1 SELECT + <= 1 UPDATE per row.
+const page = await rotateTotpEnvelopesBatch(env.DB, [kemV2Private, kemV1Private], {
+  newRecipient: { kid: "kem-v2", publicKey: kemV2Public },
+  fromKids: ["kem-v1"],
+  batchSize: 25,
+  maxBatches: 1,
+  cursor,
+});
+// Safe to log: contains only counters, cursor, and structured failure reasons.
+console.log({
+  scanned: page.scanned,
+  rotated: page.rotated,
+  skipped: page.skipped,
+  failed: page.failed,
+  nextCursor: page.nextCursor,
+  done: page.done,
+});
 ```
 
 Each row is re-wrapped with `member:<memberId>:totp_seed` AAD binding and an optimistic `WHERE encrypted_secret = ?` check. Corrupted or unknown-`kid` rows are isolated in `failures` (`MALFORMED_ENVELOPE`, `UNKNOWN_KID`, `ROTATION_FAILED`) without exposing ciphertext or decrypted seeds.

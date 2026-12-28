@@ -12,8 +12,11 @@
 //   node tools/pq-keygen.mjs --self-test
 
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fchmodSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, openSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+
+const require = createRequire(import.meta.url);
 
 const ML_DSA_65_SEED_BYTES = 32;
 const ML_DSA_65_PUBLIC_KEY_BYTES = 1952;
@@ -193,11 +196,36 @@ function parseArgs(argv) {
   return opts;
 }
 
+function resolveWranglerEntrypoint() {
+  try {
+    const pkgPath = require.resolve("wrangler/package.json", { paths: [process.cwd()] });
+    const entry = path.join(path.dirname(pkgPath), "bin", "wrangler.js");
+    if (existsSync(entry)) return entry;
+  } catch {
+    // Fall through to local node_modules check.
+  }
+  const localEntry = path.resolve(process.cwd(), "node_modules", "wrangler", "bin", "wrangler.js");
+  return existsSync(localEntry) ? localEntry : null;
+}
+
 function buildWranglerCommand(opts, secretName) {
-  const cmd = opts.wranglerBin ?? "npx";
-  const args = opts.wranglerBin
-    ? ["secret", "put", secretName]
-    : ["--no-install", "wrangler", "secret", "put", secretName];
+  let cmd = opts.wranglerBin ?? "npx";
+  let args;
+  if (opts.wranglerBin) {
+    args = ["secret", "put", secretName];
+  } else if (process.platform === "win32") {
+    // Avoid launching npx.cmd shims without a shell on Windows.
+    const entry = resolveWranglerEntrypoint();
+    if (!entry) {
+      throw new Error(
+        "Unable to locate wrangler/bin/wrangler.js on Windows. Install wrangler locally or pass --wrangler-bin.",
+      );
+    }
+    cmd = process.execPath;
+    args = [entry, "secret", "put", secretName];
+  } else {
+    args = ["--no-install", "wrangler", "secret", "put", secretName];
+  }
   if (opts.env) args.push("--env", opts.env);
   if (opts.config) args.push("--config", opts.config);
   return { cmd, args };

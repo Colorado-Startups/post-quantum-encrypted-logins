@@ -31,8 +31,9 @@ function printHelp() {
 
 Options:
   --url <baseUrl>             Target Worker base URL (or pass as positional arg)
-  --tls-endpoint <path>       Optional relative path probed for X-PQ-TLS-Status header
-  --require-pq-tls            Fail if X-PQ-TLS-Status is not pq:X25519MLKEM768
+  --tls-endpoint <path>          Optional relative path probed for X-PQ-TLS-Status header
+  --resource-metadata-path <p>   Override RFC 9728 metadata path (default: /.well-known/oauth-protected-resource)
+  --require-pq-tls               Fail if X-PQ-TLS-Status is not pq:X25519MLKEM768
   --skip-protected-resource   Skip /.well-known/oauth-protected-resource probe
   --allow-http-loopback       Allow http:// URLs strictly on 127.0.0.1, localhost, or [::1]
   --timeout-ms <ms>           Per-request timeout in milliseconds (default: 10000)
@@ -45,6 +46,7 @@ function parseArgs(argv) {
   const opts = {
     url: null,
     tlsEndpoint: null,
+    resourceMetadataPath: null,
     requirePqTls: false,
     skipProtectedResource: false,
     allowHttpLoopback: false,
@@ -81,6 +83,9 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--tls-endpoint") {
       opts.tlsEndpoint = requireValue(arg, i);
+      i += 1;
+    } else if (arg === "--resource-metadata-path") {
+      opts.resourceMetadataPath = requireValue(arg, i);
       i += 1;
     } else if (arg === "--timeout-ms") {
       const raw = Number(requireValue(arg, i));
@@ -164,30 +169,33 @@ function assertAllowedUrl(rawUrl, allowHttpLoopback) {
   throw new Error("URL must use HTTPS (or pass --allow-http-loopback for local loopback testing)");
 }
 
+function validateRelativePath(value, flag) {
+  if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) {
+    throw new Error(`${flag} must be a relative path starting with a single /`);
+  }
+  return value;
+}
+
 function buildProbeUrls(baseUrl, opts) {
   const parsedBase = assertAllowedUrl(baseUrl, opts.allowHttpLoopback);
   const basePath = trimTrailingSlashes(parsedBase.pathname);
   const rootPrefix = basePath === "" || basePath === "/" ? "" : basePath;
   const origin = parsedBase.origin;
+  const expectedIssuer = `${origin}${parsedBase.pathname === "/" && !baseUrl.endsWith("/") ? "" : parsedBase.pathname}`;
+  const prmPath = opts.resourceMetadataPath
+    ? validateRelativePath(opts.resourceMetadataPath, "--resource-metadata-path")
+    : "/.well-known/oauth-protected-resource";
 
   const probes = {
+    expectedIssuer,
     discovery: `${origin}${rootPrefix}/.well-known/openid-configuration`,
     jwks: `${origin}${rootPrefix}/.well-known/jwks.json`,
-    protectedResource: opts.skipProtectedResource
-      ? null
-      : `${origin}${rootPrefix}/.well-known/oauth-protected-resource`,
+    protectedResource: opts.skipProtectedResource ? null : `${origin}${prmPath}`,
     tlsEndpoint: null,
   };
 
   if (opts.tlsEndpoint) {
-    if (
-      !opts.tlsEndpoint.startsWith("/") ||
-      opts.tlsEndpoint.startsWith("//") ||
-      opts.tlsEndpoint.startsWith("/\\")
-    ) {
-      throw new Error("--tls-endpoint must be a relative path starting with a single /");
-    }
-    probes.tlsEndpoint = `${origin}${opts.tlsEndpoint}`;
+    probes.tlsEndpoint = `${origin}${validateRelativePath(opts.tlsEndpoint, "--tls-endpoint")}`;
   }
 
   return probes;
@@ -315,6 +323,10 @@ async function validateJwks(doc) {
         errors.push(`JWKS key[${i}] exposes forbidden private field "${privField}"`);
       }
     }
+    if (key.use !== undefined && key.use !== "sig") {
+      // Match federation importKeyringFromJwks: ignore non-signing keys for verification counts.
+      continue;
+    }
     if (typeof key.kid !== "string" || !KID_PATTERN.test(key.kid)) {
       errors.push(`JWKS key[${i}] has missing or invalid kid`);
       continue;
@@ -391,6 +403,9 @@ async function verifyEdgePq(baseUrl, opts) {
       if (typeof doc[field] !== "string" || doc[field].length === 0) {
         discErrors.push(`Missing required field "${field}"`);
       }
+    }
+    if (typeof doc.issuer === "string" && doc.issuer.length > 0 && doc.issuer !== probes.expectedIssuer) {
+      discErrors.push(`issuer "${doc.issuer}" does not match expected "${probes.expectedIssuer}"`);
     }
     if (typeof doc.jwks_uri === "string" && doc.jwks_uri.length > 0) {
       try {
@@ -560,6 +575,7 @@ async function verifyEdgePq(baseUrl, opts) {
       errors.push(...tlsErrors.map((e) => `tls_endpoint: ${e}`));
     } finally {
       clearTimeout(timer);
+      controller.abort();
     }
   }
 

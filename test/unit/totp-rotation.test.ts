@@ -520,11 +520,24 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
     expect(dryJson.ok).toBe(true);
     expect(dryJson.dry_run).toBe(true);
     expect(dryJson.probes).toEqual({
+      expectedIssuer: "https://auth.example.org/tenant",
       discovery: "https://auth.example.org/tenant/.well-known/openid-configuration",
       jwks: "https://auth.example.org/tenant/.well-known/jwks.json",
-      protectedResource: "https://auth.example.org/tenant/.well-known/oauth-protected-resource",
+      protectedResource: "https://auth.example.org/.well-known/oauth-protected-resource",
       tlsEndpoint: "https://auth.example.org/api/tls",
     });
+
+    const customPrm = runNode([
+      VERIFY_EDGE_SCRIPT,
+      "--dry-run",
+      "https://auth.example.org/tenant",
+      "--resource-metadata-path",
+      "/tenant/.well-known/oauth-protected-resource",
+    ]);
+    expect(customPrm.status).toBe(0);
+    expect(JSON.parse(customPrm.stdout).probes.protectedResource).toBe(
+      "https://auth.example.org/tenant/.well-known/oauth-protected-resource",
+    );
 
     const insecure = runNode([VERIFY_EDGE_SCRIPT, "http://auth.example.org"]);
     expect(insecure.status).toBe(2);
@@ -549,7 +562,13 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
       new Uint8Array(await crypto.subtle.exportKey("raw-public" as "raw", pair.publicKey)),
     ).toString("base64url");
 
-    let mode: "valid" | "leaked-priv" | "classical" | "cross-origin-jwks" = "valid";
+    let mode:
+      | "valid"
+      | "leaked-priv"
+      | "classical"
+      | "cross-origin-jwks"
+      | "wrong-issuer"
+      | "enc-use-only" = "valid";
     let baseOrigin = "";
 
     const server = http.createServer((req, res) => {
@@ -563,7 +582,7 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
         res.writeHead(200, headers);
         res.end(
           JSON.stringify({
-            issuer: `${baseOrigin}/tenant`,
+            issuer: mode === "wrong-issuer" ? `${baseOrigin}/other` : `${baseOrigin}/tenant`,
             authorization_endpoint: `${baseOrigin}/tenant/api/federation/authorize`,
             token_endpoint: `${baseOrigin}/tenant/api/federation/token`,
             jwks_uri:
@@ -581,12 +600,24 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
         const key: Record<string, string> = {
           kty: "AKP",
           alg: "ML-DSA-65",
-          use: "sig",
+          use: mode === "enc-use-only" ? "enc" : "sig",
           kid: "tenant-k1",
           pub: pubB64,
         };
         if (mode === "leaked-priv") key["priv"] = "LEAKED";
         res.end(JSON.stringify({ keys: [key] }));
+        return;
+      }
+      if (req.url === "/.well-known/oauth-protected-resource") {
+        res.writeHead(200, headers);
+        res.end(
+          JSON.stringify({
+            resource: `${baseOrigin}/mcp`,
+            authorization_servers: [baseOrigin],
+            bearer_methods_supported: ["header"],
+            scopes_supported: ["mcp:read"],
+          }),
+        );
         return;
       }
       if (req.url === "/tenant/.well-known/oauth-protected-resource") {
@@ -646,6 +677,24 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
       ]);
       expect(crossOrigin.status).toBe(1);
       expect(crossOrigin.stdout).toContain("does not match discovery origin");
+
+      mode = "wrong-issuer";
+      const wrongIss = await runNodeAsync([
+        VERIFY_EDGE_SCRIPT,
+        "--allow-http-loopback",
+        `${baseOrigin}/tenant`,
+      ]);
+      expect(wrongIss.status).toBe(1);
+      expect(wrongIss.stdout).toContain("does not match expected");
+
+      mode = "enc-use-only";
+      const encUse = await runNodeAsync([
+        VERIFY_EDGE_SCRIPT,
+        "--allow-http-loopback",
+        `${baseOrigin}/tenant`,
+      ]);
+      expect(encUse.status).toBe(1);
+      expect(encUse.stdout).toContain("ML-DSA-65");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
