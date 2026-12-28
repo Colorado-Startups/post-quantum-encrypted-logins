@@ -3,7 +3,7 @@ import path from "node:path";
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
-export default defineConfig(async () => {
+export default defineConfig(async ({ mode }) => {
   const migrations = await readD1Migrations(path.join(import.meta.dirname, "migrations"));
 
   return {
@@ -36,7 +36,8 @@ export default defineConfig(async () => {
               miniflare: {
                 bindings: {
                   TEST_MIGRATIONS: migrations,
-                  PQ_BENCH_REPORT: process.env["PQ_BENCH_REPORT"] ?? "",
+                  PQ_BENCH_REPORT:
+                    mode === "pq-bench" || process.env["PQ_BENCH_REPORT"] === "1" ? "1" : "",
                 },
               },
             }),

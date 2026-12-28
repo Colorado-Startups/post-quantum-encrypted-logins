@@ -463,6 +463,30 @@ describe("PQ-16 zero-cron Durable Object alarm() sweep helper", () => {
       await expect(handleAuthSweepAlarm(storage, { intervalMs: bad })).rejects.toThrow(RangeError);
     }
 
+    // Reject invalid now Date before touching storage.
+    const invalidNow = new Date(Number.NaN);
+    await expect(ensureAuthSweepAlarm(storage, { now: invalidNow })).rejects.toThrow(RangeError);
+    await expect(handleAuthSweepAlarm(storage, { now: invalidNow })).rejects.toThrow(RangeError);
+
+    // Propagate DB errors without calling setAlarm so DO runtime retries with backoff.
+    const failingStorage: DurableObjectAlarmStorageLike = {
+      sql: {
+        exec() {
+          throw new Error("sqlite_busy");
+        },
+      },
+      transactionSync<T>(closure: () => T): T {
+        return closure();
+      },
+      async getAlarm() {
+        return null;
+      },
+      async setAlarm() {
+        throw new Error("setAlarm must not be called on DB failure");
+      },
+    };
+    await expect(handleAuthSweepAlarm(failingStorage)).rejects.toThrow("sqlite_busy");
+
     db.close();
   });
 

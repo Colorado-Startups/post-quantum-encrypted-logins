@@ -128,12 +128,13 @@ export async function ensureAuthSweepAlarm(
   const intervalMs = assertValidSweepIntervalMs(
     options?.intervalMs ?? DEFAULT_AUTH_SWEEP_INTERVAL_MS,
   );
+  const now = resolveNow(options?.now);
   const existing = await storage.getAlarm();
   if (existing !== null && options?.force !== true) {
     return { scheduled: false, alarmAt: existing };
   }
 
-  const alarmAt = resolveNow(options?.now).getTime() + intervalMs;
+  const alarmAt = now.getTime() + intervalMs;
   await storage.setAlarm(alarmAt);
   return { scheduled: true, alarmAt };
 }
