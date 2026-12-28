@@ -32,9 +32,9 @@ import {
 import { ISOLATED_TENANT_TABLES } from "../../packages/core/types.js";
 
 describe("ai-connectors registry and metadata", () => {
-  it("contains exactly 20 unique canonical AI apps, open-source first, with zero alias duplicates", () => {
-    expect(AI_CLIENT_IDS).toHaveLength(20);
-    expect(new Set(AI_CLIENT_IDS).size).toBe(20);
+  it("contains exactly 23 unique canonical AI apps, open-source first, with zero alias duplicates", () => {
+    expect(AI_CLIENT_IDS).toHaveLength(23);
+    expect(new Set(AI_CLIENT_IDS).size).toBe(23);
     expect(AI_CLIENTS[AI_CLIENT_IDS[0]!].oss).toBe(true);
     expect(AI_CLIENTS[AI_CLIENT_IDS[0]!].localOpenWeight).toBe(true);
 
@@ -54,8 +54,16 @@ describe("ai-connectors registry and metadata", () => {
     }
 
     expect(resolveAiClientId("claude-code")).toBe("claude");
-    expect(resolveAiClientId("gemini")).toBe("antigravity");
-    expect(resolveAiClientId("gemini-cli")).toBe("antigravity");
+    expect(resolveAiClientId("gemini")).toBe("gemini");
+    expect(resolveAiClientId("gemini-cli")).toBe("gemini");
+    expect(resolveAiClientId("gemini-desktop")).toBe("gemini");
+    expect(resolveAiClientId("windsurf")).toBe("antigravity");
+    expect(resolveAiClientId("agy")).toBe("antigravity");
+    expect(resolveAiClientId("cursor")).toBe("grok");
+    expect(resolveAiClientId("vibe")).toBe("mistral-vibe");
+    expect(resolveAiClientId("kilocode")).toBe("kilo");
+    expect(resolveAiClientId("cline-cli")).toBe("cline");
+    expect(resolveAiClientId("kiro-cli")).toBe("kiro");
     expect(resolveAiClientId("codex")).toBe("openai");
     expect(resolveAiClientId("unknown-ai-app")).toBeNull();
     expect(resolveAiClientId("a".repeat(65))).toBeNull();

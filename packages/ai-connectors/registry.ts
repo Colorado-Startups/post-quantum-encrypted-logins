@@ -1,5 +1,5 @@
 /**
- * Canonical registry of 20 supported AI desktop and CLI applications
+ * Canonical registry of 23 supported AI desktop and CLI applications
  * (open-source and local open-weight clients first).
  *
  * Runtime client metadata and alias resolution are derived from
@@ -23,21 +23,24 @@ export type AiClientId =
   | "openclaw"
   | "openhands"
   | "opencode"
+  | "mistral-vibe"
+  | "kilo"
+  | "cline"
   | "jan"
+  | "zed"
   | "anythingllm"
   | "ollama"
-  | "zed"
   | "lmstudio"
   | "boodlebox"
   | "claude"
+  | "gemini"
   | "antigravity"
   | "openai"
-  | "m365-copilot"
   | "grok"
   | "devin"
   | "github-copilot"
-  | "cursor"
-  | "windsurf";
+  | "m365-copilot"
+  | "kiro";
 
 export type AiClientTier = ClientTier;
 

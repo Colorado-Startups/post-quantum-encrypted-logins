@@ -66,7 +66,7 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     ]);
   });
 
-  it("serves RFC 9728 PRM, RFC 8414 AS metadata, 20 apps, and enforces DCR LRU cap", async () => {
+  it("serves RFC 9728 PRM, RFC 8414 AS metadata, 23 apps, and enforces DCR LRU cap", async () => {
     const handlers = createAiConnectorHandlers({
       issuer: ORIGIN,
       resource: RESOURCE,
@@ -87,7 +87,7 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     expect(asMeta.code_challenge_methods_supported).toEqual(["S256"]);
 
     const apps = (await handlers.handleListApps().json()) as { apps: Array<{ id: string }> };
-    expect(apps.apps).toHaveLength(20);
+    expect(apps.apps).toHaveLength(23);
 
     // Reject banned redirect URI
     const badReg = await handlers.handleRegister(
@@ -656,7 +656,7 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     });
     expect(nanTtl.ok).toBe(true);
     if (nanTtl.ok) {
-      expect(nanTtl.aiClientId).toBe("antigravity");
+      expect(nanTtl.aiClientId).toBe("gemini");
       expect(nanTtl.expiresAt).toBe(expectedExpiry);
     }
 
@@ -1249,11 +1249,23 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
        SELECT 'g-alias-1', id, 'gemini-cli', 'pairing_code', '["mcp:read"]', '["mcp:read"]', 'at-alias-1', '2030-01-01T00:00:00Z', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z'
        FROM community_members WHERE email = 'browser-ai@example.org'`,
     ).run();
-    const aliasRevoke = await handlers.handleRevokeGrant(
+    const geminiRevoke = await handlers.handleRevokeGrant(
+      postJson("/api/ai-oauth/grants/revoke", { ai_client_id: "gemini" }, sessionCookie),
+      d1Env,
+    );
+    expect(await geminiRevoke.json()).toEqual({ ok: true, revoked: 1 });
+
+    await env.DB.prepare(
+      `INSERT INTO ai_client_grants
+         (id, member_id, ai_client_id, link_method, scopes, refresh_scopes, access_token_hash, access_expires_at, created_at, updated_at)
+       SELECT 'g-alias-2', id, 'windsurf', 'pairing_code', '["mcp:read"]', '["mcp:read"]', 'at-alias-2', '2030-01-01T00:00:00Z', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z'
+       FROM community_members WHERE email = 'browser-ai@example.org'`,
+    ).run();
+    const antigravityRevoke = await handlers.handleRevokeGrant(
       postJson("/api/ai-oauth/grants/revoke", { ai_client_id: "antigravity" }, sessionCookie),
       d1Env,
     );
-    expect(await aliasRevoke.json()).toEqual({ ok: true, revoked: 1 });
+    expect(await antigravityRevoke.json()).toEqual({ ok: true, revoked: 1 });
   });
 
   it("authorizes approved MCP subpath grants directionally and caches CIMD clientUri safely", async () => {
