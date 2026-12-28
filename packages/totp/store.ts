@@ -111,9 +111,11 @@ export async function confirmMemberTotp(
        SET verified_at = COALESCE(verified_at, ?),
            last_used_step = ?,
            updated_at = ?
-       WHERE member_id = ? AND (last_used_step IS NULL OR last_used_step < ?)`,
+       WHERE member_id = ?
+         AND encrypted_secret = ?
+         AND (last_used_step IS NULL OR last_used_step < ?)`,
     )
-    .bind(nowIso, checked.matchedStep, nowIso, input.memberId, checked.matchedStep)
+    .bind(nowIso, checked.matchedStep, nowIso, input.memberId, row.encrypted_secret, checked.matchedStep)
     .run();
   if ((res.meta.changes ?? 0) === 0) {
     return { confirmed: false, matchedStep: null };

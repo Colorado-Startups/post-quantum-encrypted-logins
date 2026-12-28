@@ -7,6 +7,7 @@ import {
   joinMember,
   type AuthEmailDispatch,
   type D1AuthEnv,
+  type D1LikeDatabase,
 } from "../../packages/cloudflare-d1/index.js";
 import {
   generateMlDsa65KeyPair,
@@ -15,6 +16,7 @@ import {
 import {
   STEP_UP_HEADER,
   confirmMemberTotp,
+  confirmPendingMemberTotpWithRecoveryCodes,
   countRemainingRecoveryCodes,
   createTotpHandlers,
   disableMemberTotp,
@@ -591,5 +593,83 @@ describe("PQ-4 encrypted TOTP & recovery codes D1 store (workerd)", () => {
       expect(staleRes.code).toBe("STEP_UP_REQUIRED");
       expect(staleRes.response.status).toBe(403);
     }
+  });
+
+  it("requires step-up or fresh session on POST /enroll and pins encrypted_secret on confirm", async () => {
+    const kem = await generateMlKem768KeyPair(true);
+    let nowSec = 1_700_000_000;
+    const now = () => new Date(nowSec * 1000);
+    const sent: AuthEmailDispatch[] = [];
+    const authHandlers = createD1AuthHandlers({
+      now,
+      onSendAuthEmail: (d) => {
+        sent.push(d);
+      },
+    });
+    const totpHandlers = createTotpHandlers({
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v1", publicKey: kem.publicKey },
+      keyring: [{ kid: "kem-v1", privateKey: kem.privateKey }],
+      now,
+    });
+    const authEnv: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+
+    await authHandlers.handleJoin(req("POST", "/api/auth/join", { body: { email: "race@example.org" } }), authEnv);
+    const verifyRes = await authHandlers.handleVerify(
+      req("POST", "/api/auth/verify", { body: { token: sent[0]!.token } }),
+      authEnv,
+    );
+    const sessionCookie = getCookie(verifyRes, "cs_session");
+    const memberId = ((await verifyRes.json()) as { member: { id: string } }).member.id;
+
+    // Stale session without X-CS-Step-Up cannot enroll TOTP.
+    nowSec += 301;
+    const staleEnroll = await totpHandlers.handleEnroll(
+      req("POST", "/api/auth/totp/enroll", { cookie: sessionCookie }),
+      authEnv,
+    );
+    expect(staleEnroll.status).toBe(403);
+    expect(await staleEnroll.json()).toMatchObject({ error: "step_up_required" });
+
+    // Confirm race: pending enrollment replaced between verify and batch write must fail cleanly.
+    const first = await enrollMemberTotp(env.DB, {
+      memberId,
+      accountName: "race@example.org",
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v1", publicKey: kem.publicKey },
+      now: now(),
+    });
+    const firstCode = (await generateTotpCode(first.secretBase32, { timestampSeconds: nowSec })).code;
+
+    const raceDb: D1LikeDatabase = {
+      prepare: env.DB.prepare.bind(env.DB),
+      async batch(statements) {
+        await enrollMemberTotp(env.DB, {
+          memberId,
+          accountName: "race@example.org",
+          issuer: "PQ Test",
+          recipient: { kid: "kem-v1", publicKey: kem.publicKey },
+          now: now(),
+        });
+        return env.DB.batch(statements);
+      },
+    };
+    const raceResult = await confirmPendingMemberTotpWithRecoveryCodes(raceDb, {
+      memberId,
+      code: firstCode,
+      pepper: TEST_PEPPER,
+      keyring: [{ kid: "kem-v1", privateKey: kem.privateKey }],
+      timestampSeconds: nowSec,
+      now: now(),
+    });
+    expect(raceResult).toEqual({ confirmed: false, code: "invalid_code" });
+
+    const factor = await env.DB.prepare(
+      "SELECT verified_at FROM member_totp_factors WHERE member_id = ?",
+    )
+      .bind(memberId)
+      .first<{ verified_at: string | null }>();
+    expect(factor?.verified_at).toBeNull();
+    expect(await countRemainingRecoveryCodes(env.DB, memberId)).toBe(0);
   });
 });
