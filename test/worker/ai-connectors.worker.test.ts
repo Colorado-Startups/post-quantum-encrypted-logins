@@ -1062,6 +1062,7 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     const badRedirectGet = await handlers.handleAuthorizeGet(
       new Request(
         `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&scope=mcp:read`,
+        { headers: { Cookie: sessionCookie } },
       ),
       d1Env,
     );
@@ -1194,6 +1195,7 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
     const badStateGet = await handlers.handleAuthorizeGet(
       new Request(
         `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent(callbackUri)}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256&state=${encodeURIComponent("bad\nstate")}`,
+        { headers: { Cookie: sessionCookie } },
       ),
       d1Env,
     );
@@ -1252,5 +1254,166 @@ describe("AI connectors OAuth 2.1 PKCE/DCR & pairing codes (workerd)", () => {
       d1Env,
     );
     expect(await aliasRevoke.json()).toEqual({ ok: true, revoked: 1 });
+  });
+
+  it("authorizes approved MCP subpath grants directionally and caches CIMD clientUri safely", async () => {
+    const cimdClientId = "https://cached-mcp.example/oauth/client-metadata.json";
+    let cimdFetchCount = 0;
+    const cimdFetch: typeof fetch = async (input) => {
+      cimdFetchCount += 1;
+      if (String(input) !== cimdClientId) return new Response(null, { status: 404 });
+      return new Response(
+        JSON.stringify({
+          client_id: cimdClientId,
+          client_name: "Cached MCP App",
+          client_uri: "https://cached-mcp.example/",
+          redirect_uris: ["http://127.0.0.1/callback"],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          scope: "mcp:read mcp:tools",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const observedClientUris: Array<string | null> = [];
+    const handlers = createAiConnectorHandlers({
+      issuer: ORIGIN,
+      resource: RESOURCE,
+      cimdFetch,
+      renderConsent: (ctx) => {
+        observedClientUris.push(ctx.clientUri);
+        return new Response(JSON.stringify({ clientUri: ctx.clientUri }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    const d1Env: D1AuthEnv = { DB: env.DB, PASSWORD_PEPPER: TEST_PEPPER };
+    const sessionCookie = await createSignedInMember("subpath-cimd@example.org", d1Env);
+    const pkce = await createPkce();
+    const callbackUri = "http://127.0.0.1:44444/callback";
+    const subpathResource = `${RESOURCE}/alpha`;
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: cimdClientId,
+      redirect_uri: callbackUri,
+      code_challenge: pkce.codeChallenge,
+      code_challenge_method: "S256",
+      scope: "mcp:read",
+      resource: subpathResource,
+      state: "sub-1",
+    });
+
+    // Unauthenticated GET /authorize redirects to /login with ZERO outbound CIMD fetches.
+    const unauth = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`),
+      d1Env,
+    );
+    expect(unauth.status).toBe(302);
+    expect(unauth.headers.get("Location")).toContain("/login?next=");
+    expect(cimdFetchCount).toBe(0);
+
+    // Cold authenticated GET fetches CIMD once and passes clientUri.
+    const cold = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(cold.status).toBe(200);
+    expect(cimdFetchCount).toBe(1);
+
+    // Warm authenticated GET hits D1 cache (no second fetch) and preserves clientUri.
+    const warm = await handlers.handleAuthorizeGet(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize?${params.toString()}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      d1Env,
+    );
+    expect(warm.status).toBe(200);
+    expect(cimdFetchCount).toBe(1);
+    expect(observedClientUris).toEqual([
+      "https://cached-mcp.example/",
+      "https://cached-mcp.example/",
+    ]);
+
+    // Authenticated GET with unregistered redirect_uri returns inline 400 with zero redirect.
+    const badRedir = await handlers.handleAuthorizeGet(
+      new Request(
+        `${ORIGIN}/api/ai-oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256`,
+        { headers: { Cookie: sessionCookie } },
+      ),
+      d1Env,
+    );
+    expect(badRedir.status).toBe(400);
+    expect(badRedir.headers.get("Location")).toBeNull();
+
+    // Approve subpath grant -> token exchange -> authorizeMcpRequest directional checks.
+    const approve = await handlers.handleAuthorize(
+      new Request(`${ORIGIN}/api/ai-oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie,
+        },
+        body: new URLSearchParams({ ...Object.fromEntries(params), decision: "approve" }).toString(),
+      }),
+      d1Env,
+    );
+    expect(approve.status).toBe(302);
+    const code = new URL(approve.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokRes = await handlers.handleToken(
+      postJson("/api/ai-oauth/token", {
+        grant_type: "authorization_code",
+        code,
+        client_id: cimdClientId,
+        redirect_uri: callbackUri,
+        code_verifier: pkce.codeVerifier,
+        resource: subpathResource,
+      }),
+      d1Env,
+    );
+    expect(tokRes.status).toBe(200);
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+
+    // Exact approved subpath (with and without query) succeeds.
+    expect(
+      (
+        await handlers.authorizeMcpRequest(
+          new Request(subpathResource, { headers: { Authorization: `Bearer ${access_token}` } }),
+          d1Env,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await handlers.authorizeMcpRequest(
+          new Request(`${subpathResource}?session=1`, {
+            headers: { Authorization: `Bearer ${access_token}` },
+          }),
+          d1Env,
+        )
+      ).ok,
+    ).toBe(true);
+
+    // Parent /mcp and sibling /mcp/beta are rejected with 401.
+    const parentDenied = await handlers.authorizeMcpRequest(
+      new Request(RESOURCE, { headers: { Authorization: `Bearer ${access_token}` } }),
+      d1Env,
+    );
+    expect(parentDenied.ok).toBe(false);
+    if (!parentDenied.ok) expect(parentDenied.response.status).toBe(401);
+
+    const siblingDenied = await handlers.authorizeMcpRequest(
+      new Request(`${RESOURCE}/beta`, { headers: { Authorization: `Bearer ${access_token}` } }),
+      d1Env,
+    );
+    expect(siblingDenied.ok).toBe(false);
+    if (!siblingDenied.ok) expect(siblingDenied.response.status).toBe(401);
   });
 });

@@ -17,11 +17,12 @@ import {
   type SessionMember,
 } from "../cloudflare-d1/index.js";
 import { HOST_ONLY_COOKIES } from "../core/types.js";
-import { normalizeResourceUrl, resourceMatches } from "./cimd.js";
+import { isCimdClientId, normalizeResourceUrl, resourceMatches } from "./cimd.js";
 import {
   buildAuthorizationServerMetadata,
   buildProtectedResourceMetadata,
   buildWwwAuthenticateHeader,
+  isValidOAuth21RedirectUri,
   matchesRegisteredRedirectUri,
   parseScopeString,
   validateRequestedScopes,
@@ -592,7 +593,7 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
     const redirectUri = params.get("redirect_uri")?.trim() ?? "";
     const now = getNow();
 
-    // 1. Always validate client_id before any redirect.
+    // 1. Validate client_id and redirect_uri presence before any redirect or outbound fetch.
     if (!clientId) {
       return await buildInlineAuthorizeError(
         request,
@@ -602,6 +603,58 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
         options.renderError,
       );
     }
+    if (!redirectUri) {
+      return await buildInlineAuthorizeError(
+        request,
+        "invalid_redirect_uri",
+        400,
+        "Missing redirect_uri parameter",
+        options.renderError,
+      );
+    }
+
+    // For CIMD URLs, require an authenticated session before making any
+    // outbound metadata fetch so anonymous callers cannot trigger fetches.
+    let member: SessionMember | null = null;
+    const isCimdRequest = isCimdClientId(clientId);
+    if (isCimdRequest) {
+      if (!isValidOAuth21RedirectUri(redirectUri)) {
+        return await buildInlineAuthorizeError(
+          request,
+          "invalid_redirect_uri",
+          400,
+          "Invalid or unregistered redirect_uri",
+          options.renderError,
+        );
+      }
+      member = await readSessionMember(env.DB, request, {
+        now,
+        cookieName: sessionCookieName,
+      });
+      if (!member) {
+        const returnPath = sanitizeReturnPath(url);
+        if (!returnPath) {
+          return await buildInlineAuthorizeError(
+            request,
+            "invalid_request",
+            400,
+            "Authorization URL exceeds maximum length",
+            options.renderError,
+          );
+        }
+        const loginUrl = new URL(loginPath, url.origin);
+        loginUrl.searchParams.set(returnToParam, returnPath);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `${loginUrl.pathname}${loginUrl.search}`,
+            "Cache-Control": "no-store",
+            Pragma: "no-cache",
+          },
+        });
+      }
+    }
+
     const resolved = await resolveOAuthClient(env.DB, clientId, {
       allowedScopes: scopesSupported,
       maxClients: maxDcrClients,
@@ -620,8 +673,8 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
       );
     }
 
-    // 2. Always validate redirect_uri before any redirect.
-    if (!redirectUri || !matchesRegisteredRedirectUri(redirectUri, resolved.client.redirectUris)) {
+    // 2. Always validate redirect_uri against registered URIs before any callback redirect.
+    if (!matchesRegisteredRedirectUri(redirectUri, resolved.client.redirectUris)) {
       return await buildInlineAuthorizeError(
         request,
         "invalid_redirect_uri",
@@ -690,10 +743,12 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
     }
 
     // 9. Require authenticated member session (redirect to loginPath otherwise).
-    const member = await readSessionMember(env.DB, request, {
-      now,
-      cookieName: sessionCookieName,
-    });
+    if (!member) {
+      member = await readSessionMember(env.DB, request, {
+        now,
+        cookieName: sessionCookieName,
+      });
+    }
     if (!member) {
       const returnPath = sanitizeReturnPath(url);
       if (!returnPath) {
@@ -1205,6 +1260,7 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
     reqOpts?: {
       allowAnonymousReadOnly?: boolean | undefined;
       requiredScopes?: readonly string[] | undefined;
+      expectedResource?: string | undefined;
     },
   ): Promise<
     | { ok: true; anonymous: true }
@@ -1246,8 +1302,23 @@ export function createAiConnectorHandlers(options: AiConnectorHandlerOptions) {
       };
     }
 
+    let effectiveExpectedResource = canonicalResource;
+    if (reqOpts?.expectedResource !== undefined) {
+      effectiveExpectedResource = reqOpts.expectedResource;
+    } else {
+      try {
+        const parsedReq = new URL(request.url);
+        const reqResource = normalizeResourceUrl(`${parsedReq.origin}${parsedReq.pathname}`);
+        if (reqResource && resourceMatches(canonicalResource, reqResource)) {
+          effectiveExpectedResource = reqResource;
+        }
+      } catch {
+        // Keep configured canonicalResource fallback.
+      }
+    }
+
     const verified = await verifyAiConnectorAccessToken(env.DB, bearer.token, {
-      expectedResource: options.resource,
+      expectedResource: effectiveExpectedResource,
       requiredScopes: reqOpts?.requiredScopes,
       now: getNow(),
     });

@@ -497,6 +497,20 @@ export async function getDcrClient(
   return row ? mapDcrClientRow(row) : null;
 }
 
+const MAX_CIMD_URI_CACHE_ENTRIES = 500;
+const cimdClientUriCache = new Map<string, string | null>();
+
+function rememberCimdClientUri(clientId: string, clientUri: string | null): void {
+  if (cimdClientUriCache.has(clientId)) {
+    cimdClientUriCache.delete(clientId);
+  }
+  cimdClientUriCache.set(clientId, clientUri);
+  if (cimdClientUriCache.size > MAX_CIMD_URI_CACHE_ENTRIES) {
+    const oldestKey = cimdClientUriCache.keys().next().value;
+    if (oldestKey !== undefined) cimdClientUriCache.delete(oldestKey);
+  }
+}
+
 export async function upsertCimdClient(
   db: D1LikeDatabase,
   metadata: CimdClientMetadata,
@@ -540,6 +554,8 @@ export async function upsertCimdClient(
       nowIso,
     )
     .run();
+
+  rememberCimdClientUri(metadata.clientId, metadata.clientUri);
 
   return {
     ok: true,
@@ -603,7 +619,13 @@ export async function resolveOAuthClient(
   if (existing) {
     const ageMs = now.getTime() - Date.parse(existing.createdAt);
     if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < cacheTtlMs) {
-      return { ok: true, client: existing, isCimd: true, clientHost, clientUri: null };
+      return {
+        ok: true,
+        client: existing,
+        isCimd: true,
+        clientHost,
+        clientUri: cimdClientUriCache.get(clientId) ?? null,
+      };
     }
   }
 
