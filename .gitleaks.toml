@@ -76,3 +76,14 @@ regexTarget = "secret"
 regexes = [
   '^strong-do-passphrase-1$',
 ]
+
+[[allowlists]]
+description = "Allow synthetic public WebAuthn authenticatorData fixture (sha256(auth.example.org) || flags || signCount)"
+condition = "AND"
+paths = [
+  '^test/shared/webauthn-dto-vectors\.json$',
+]
+regexTarget = "secret"
+regexes = [
+  '^2pt_Ia1Df1Z1Pqm4Cb-1_LEw2orDtyRggc7RK5JlDX8FAAAAAg$',
+]

@@ -307,4 +307,19 @@ fn ios_swift_plugin_package_and_symbols_match_contract() {
     assert!(models_swift.contains("clientDataJSON"));
     assert!(models_swift.contains("attestationObject"));
     assert!(models_swift.contains("authenticatorData"));
+    assert!(!plugin_swift.contains("compactMap { descriptor in"));
+}
+
+#[test]
+fn ios_channel_error_from_rejected_preserves_swift_error_codes() {
+    let err = pq_auth_tauri::ios_channel_error_from_rejected(
+        Some("user_cancelled".to_owned()),
+        Some("cancelled".to_owned()),
+    );
+    assert_eq!(err.code, "user_cancelled");
+    assert_eq!(err.message, "cancelled");
+
+    let fallback = pq_auth_tauri::ios_channel_error_from_rejected(None, None);
+    assert_eq!(fallback.code, "platform_error");
+    assert_eq!(fallback.message, "iOS plugin command rejected");
 }

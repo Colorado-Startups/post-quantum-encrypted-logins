@@ -277,12 +277,23 @@ public enum PasskeyValidation {
 
   public static func validateCreationOptions(
     _ options: PublicKeyCredentialCreationOptionsDto
-  ) throws -> (challenge: Data, userId: Data) {
+  ) throws -> (challenge: Data, userId: Data, excludedCredentialIds: [Data]) {
     guard !options.rp.id.isEmpty, !options.rp.id.contains("/"), !options.rp.id.contains(":") else {
       throw PasskeyModelError.invalidOptions("invalid_rp_id")
     }
+    guard options.timeout > 0 && options.timeout <= 600_000 else {
+      throw PasskeyModelError.invalidOptions("invalid_timeout")
+    }
+    guard options.attestation == "none" else {
+      throw PasskeyModelError.invalidOptions("invalid_attestation")
+    }
     guard !options.pubKeyCredParams.isEmpty else {
       throw PasskeyModelError.invalidOptions("empty_pub_key_cred_params")
+    }
+    for param in options.pubKeyCredParams {
+      guard param.type == "public-key" else {
+        throw PasskeyModelError.invalidOptions("invalid_pub_key_cred_param_type")
+      }
     }
     guard let challenge = Data(base64UrlEncoded: options.challenge) else {
       throw PasskeyModelError.invalidBase64Url("invalid_challenge")
@@ -290,18 +301,49 @@ public enum PasskeyValidation {
     guard let userId = Data(base64UrlEncoded: options.user.id) else {
       throw PasskeyModelError.invalidBase64Url("invalid_user_id")
     }
-    return (challenge, userId)
+    var excludedIds: [Data] = []
+    if let excluded = options.excludeCredentials {
+      guard excluded.count <= 64 else {
+        throw PasskeyModelError.invalidOptions("too_many_excluded_credentials")
+      }
+      for descriptor in excluded {
+        guard descriptor.type == "public-key",
+              let idData = Data(base64UrlEncoded: descriptor.id)
+        else {
+          throw PasskeyModelError.invalidOptions("invalid_excluded_credential")
+        }
+        excludedIds.append(idData)
+      }
+    }
+    return (challenge, userId, excludedIds)
   }
 
   public static func validateRequestOptions(
     _ options: PublicKeyCredentialRequestOptionsDto
-  ) throws -> Data {
+  ) throws -> (challenge: Data, allowedCredentialIds: [Data]) {
     guard !options.rpId.isEmpty, !options.rpId.contains("/"), !options.rpId.contains(":") else {
       throw PasskeyModelError.invalidOptions("invalid_rp_id")
+    }
+    guard options.timeout > 0 && options.timeout <= 600_000 else {
+      throw PasskeyModelError.invalidOptions("invalid_timeout")
     }
     guard let challenge = Data(base64UrlEncoded: options.challenge) else {
       throw PasskeyModelError.invalidBase64Url("invalid_challenge")
     }
-    return challenge
+    var allowedIds: [Data] = []
+    if let allowed = options.allowCredentials {
+      guard allowed.count <= 64 else {
+        throw PasskeyModelError.invalidOptions("too_many_allowed_credentials")
+      }
+      for descriptor in allowed {
+        guard descriptor.type == "public-key",
+              let idData = Data(base64UrlEncoded: descriptor.id)
+        else {
+          throw PasskeyModelError.invalidOptions("invalid_allowed_credential")
+        }
+        allowedIds.append(idData)
+      }
+    }
+    return (challenge, allowedIds)
   }
 }

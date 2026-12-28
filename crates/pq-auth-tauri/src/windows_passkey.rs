@@ -126,11 +126,37 @@ pub const fn map_user_verification(uv: UserVerificationRequirement) -> u32 {
     }
 }
 
+/// `WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE` in `webauthn.h` (`0` is `ANY`).
+pub const WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE: u32 = 1;
+
+/// `WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3` (`webauthn.h`).
+pub const WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3: u32 = 3;
+
+/// `WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_4` (`webauthn.h`).
+pub const WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_4: u32 = 4;
+
+/// `WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_4` (`webauthn.h`).
+pub const WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_4: u32 = 4;
+
+/// Selects the highest `WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS`
+/// struct version supported by the runtime `WebAuthNGetApiVersionNumber()` value.
+#[must_use]
+pub const fn select_make_credential_options_version(api_version: u32) -> u32 {
+    if api_version >= 3 {
+        WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_4
+    } else {
+        WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3
+    }
+}
+
 /// Returns `(require_resident_key, prefer_resident_key)` Win32 `BOOL` values.
+///
+/// Per `webauthn.h`, `bPreferResidentKey = TRUE` overrides
+/// `bRequireResidentKey`, so `Required` must set `(1, 0)`.
 #[must_use]
 pub const fn map_resident_key(rk: ResidentKeyRequirement) -> (i32, i32) {
     match rk {
-        ResidentKeyRequirement::Required => (1, 1),
+        ResidentKeyRequirement::Required => (1, 0),
         ResidentKeyRequirement::Preferred => (0, 1),
         ResidentKeyRequirement::Discouraged => (0, 0),
     }
@@ -254,9 +280,11 @@ mod ffi {
     };
 
     use super::{
-        WindowsHelloConfig, assemble_assertion_response, assemble_registration_response,
-        build_windows_client_data, encode_wide_nul, map_cose_params, map_resident_key,
-        map_user_verification, map_webauthn_hresult,
+        WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
+        WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_4, WindowsHelloConfig,
+        assemble_assertion_response, assemble_registration_response, build_windows_client_data,
+        encode_wide_nul, map_cose_params, map_resident_key, map_user_verification,
+        map_webauthn_hresult, select_make_credential_options_version,
     };
 
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -267,9 +295,6 @@ mod ffi {
     const WEBAUTHN_CLIENT_DATA_CURRENT_VERSION: u32 = 1;
     const WEBAUTHN_COSE_CREDENTIAL_PARAMETER_CURRENT_VERSION: u32 = 1;
     const WEBAUTHN_CREDENTIAL_CURRENT_VERSION: u32 = 1;
-    const WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3: u32 = 3;
-    const WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_2: u32 = 2;
-    const WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE: u32 = 0;
     const WEBAUTHN_ENTERPRISE_ATTESTATION_NONE: u32 = 0;
     const WEBAUTHN_LARGE_BLOB_SUPPORT_NONE: u32 = 0;
 
@@ -349,7 +374,7 @@ mod ffi {
     }
 
     #[repr(C)]
-    struct WebAuthnAuthenticatorMakeCredentialOptionsV3 {
+    struct WebAuthnAuthenticatorMakeCredentialOptionsV4 {
         dw_version: u32,
         dw_timeout_milliseconds: u32,
         credential_list: WebAuthnCredentials,
@@ -383,7 +408,7 @@ mod ffi {
     }
 
     #[repr(C)]
-    struct WebAuthnAuthenticatorGetAssertionOptionsV2 {
+    struct WebAuthnAuthenticatorGetAssertionOptionsV4 {
         dw_version: u32,
         dw_timeout_milliseconds: u32,
         credential_list: WebAuthnCredentials,
@@ -409,6 +434,7 @@ mod ffi {
         pb_user_id: *const u8,
     }
 
+    type FnGetApiVersionNumber = unsafe extern "system" fn() -> u32;
     type FnIsAvailable = unsafe extern "system" fn(*mut i32) -> u32;
     type FnMakeCredential = unsafe extern "system" fn(
         *mut c_void,
@@ -416,7 +442,7 @@ mod ffi {
         *const WebAuthnUserEntityInformation,
         *const WebAuthnCoseCredentialParameters,
         *const WebAuthnClientData,
-        *const WebAuthnAuthenticatorMakeCredentialOptionsV3,
+        *const WebAuthnAuthenticatorMakeCredentialOptionsV4,
         *mut *mut WebAuthnCredentialAttestation,
     ) -> u32;
     type FnFreeAttestation = unsafe extern "system" fn(*mut WebAuthnCredentialAttestation);
@@ -424,7 +450,7 @@ mod ffi {
         *mut c_void,
         *const u16,
         *const WebAuthnClientData,
-        *const WebAuthnAuthenticatorGetAssertionOptionsV2,
+        *const WebAuthnAuthenticatorGetAssertionOptionsV4,
         *mut *mut WebAuthnAssertion,
     ) -> u32;
     type FnFreeAssertion = unsafe extern "system" fn(*mut WebAuthnAssertion);
@@ -547,8 +573,15 @@ mod ffi {
         if ptr.is_null() {
             return Err(PasskeyError::InvalidResponse("webauthn.dll returned null buffer".into()));
         }
-        // SAFETY: Caller guarantees `ptr` is valid for `len` bytes for lifetime `'a`.
-        Ok(unsafe { slice::from_raw_parts(ptr, len as usize) })
+        isize::try_from(len).map_err(|_| {
+            PasskeyError::InvalidResponse("webauthn.dll buffer exceeds isize".into())
+        })?;
+        let byte_len = usize::try_from(len).map_err(|_| {
+            PasskeyError::InvalidResponse("webauthn.dll buffer exceeds usize".into())
+        })?;
+        // SAFETY: Caller guarantees `ptr` is valid for `byte_len` bytes for lifetime `'a`,
+        // and `len` has been verified to fit in both `isize` and `usize`.
+        Ok(unsafe { slice::from_raw_parts(ptr, byte_len) })
     }
 
     /// Windows Hello passkey provider backed by system `webauthn.dll`.
@@ -593,6 +626,16 @@ mod ffi {
                 unsafe { mem::transmute(dll.proc_addr(b"WebAuthNAuthenticatorMakeCredential\0")?) };
             let free_att: FnFreeAttestation =
                 unsafe { mem::transmute(dll.proc_addr(b"WebAuthNFreeCredentialAttestation\0")?) };
+            let api_version = match dll.proc_addr(b"WebAuthNGetApiVersionNumber\0") {
+                Ok(sym) => {
+                    // SAFETY: Export signature matches Windows `webauthn.h`.
+                    let get_ver: FnGetApiVersionNumber = unsafe { mem::transmute(sym) };
+                    // SAFETY: `WebAuthNGetApiVersionNumber` takes no arguments.
+                    unsafe { get_ver() }
+                }
+                Err(_) => 1,
+            };
+            let make_options_version = select_make_credential_options_version(api_version);
 
             let rp_id = encode_wide_nul(&options.rp.id)?;
             let rp_name = encode_wide_nul(&options.rp.name)?;
@@ -651,8 +694,8 @@ mod ffi {
             };
             let (require_rk, prefer_rk) =
                 map_resident_key(options.authenticator_selection.resident_key);
-            let native_options = WebAuthnAuthenticatorMakeCredentialOptionsV3 {
-                dw_version: WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3,
+            let native_options = WebAuthnAuthenticatorMakeCredentialOptionsV4 {
+                dw_version: make_options_version,
                 dw_timeout_milliseconds: u32::try_from(options.timeout).unwrap_or(u32::MAX),
                 credential_list: WebAuthnCredentials {
                     c_credentials: u32::try_from(excluded_creds.len()).map_err(|_| {
@@ -744,8 +787,8 @@ mod ffi {
                 pb_client_data_json: client_data_bytes.as_ptr(),
                 pwsz_hash_alg_id: hash_alg.as_ptr(),
             };
-            let native_options = WebAuthnAuthenticatorGetAssertionOptionsV2 {
-                dw_version: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_2,
+            let native_options = WebAuthnAuthenticatorGetAssertionOptionsV4 {
+                dw_version: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_4,
                 dw_timeout_milliseconds: u32::try_from(options.timeout).unwrap_or(u32::MAX),
                 credential_list: WebAuthnCredentials {
                     c_credentials: u32::try_from(allowed_creds.len()).map_err(|_| {
@@ -831,8 +874,18 @@ mod tests {
         let algs = map_cose_params(&default_pub_key_cred_params()).unwrap();
         assert_eq!(algs, vec![-49, -48, -50, -8, -7]);
         assert_eq!(map_user_verification(UserVerificationRequirement::Required), 1);
-        assert_eq!(map_resident_key(ResidentKeyRequirement::Required), (1, 1));
+        assert_eq!(map_resident_key(ResidentKeyRequirement::Required), (1, 0));
         assert_eq!(map_resident_key(ResidentKeyRequirement::Preferred), (0, 1));
+        assert_eq!(map_resident_key(ResidentKeyRequirement::Discouraged), (0, 0));
+        assert_eq!(WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE, 1);
+        assert_eq!(
+            select_make_credential_options_version(1),
+            WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3
+        );
+        assert_eq!(
+            select_make_credential_options_version(3),
+            WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_4
+        );
 
         assert_eq!(map_webauthn_hresult(0x8007_04C7), PasskeyError::UserCancelled);
         assert_eq!(map_webauthn_hresult(0x8009_0036), PasskeyError::UserCancelled);

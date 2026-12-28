@@ -56,7 +56,9 @@ final class PqAuthPlugin: Plugin {
       }
 
       let completion: (URL?, Error?) -> Void = { [weak self] callbackURL, error in
-        self?.activeWebAuthSession = nil
+        DispatchQueue.main.async { [weak self] in
+          self?.activeWebAuthSession = nil
+        }
         if let error = error as? ASWebAuthenticationSessionError,
            error.code == .canceledLogin {
           invoke.reject("Sign-in cancelled by user", code: "user_cancelled")
@@ -109,7 +111,7 @@ final class PqAuthPlugin: Plugin {
 
   @objc public func registerPasskey(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(PublicKeyCredentialCreationOptionsDto.self)
-    let validated: (challenge: Data, userId: Data)
+    let validated: (challenge: Data, userId: Data, excludedCredentialIds: [Data])
     do {
       validated = try PasskeyValidation.validateCreationOptions(args)
     } catch {
@@ -140,12 +142,9 @@ final class PqAuthPlugin: Plugin {
       )
       if #available(iOS 17.4, macOS 14.4, *) {
         request.attestationPreference = .none
-        if let excluded = args.excludeCredentials, !excluded.isEmpty {
-          request.excludedCredentials = excluded.compactMap { descriptor in
-            guard let idData = Data(base64UrlEncoded: descriptor.id) else {
-              return nil
-            }
-            return ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: idData)
+        if !validated.excludedCredentialIds.isEmpty {
+          request.excludedCredentials = validated.excludedCredentialIds.map { idData in
+            ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: idData)
           }
         }
       }
@@ -161,9 +160,9 @@ final class PqAuthPlugin: Plugin {
 
   @objc public func authenticatePasskey(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(PublicKeyCredentialRequestOptionsDto.self)
-    let challengeData: Data
+    let validated: (challenge: Data, allowedCredentialIds: [Data])
     do {
-      challengeData = try PasskeyValidation.validateRequestOptions(args)
+      validated = try PasskeyValidation.validateRequestOptions(args)
     } catch {
       invoke.reject("Invalid passkey authentication options", code: "invalid_options")
       return
@@ -182,14 +181,11 @@ final class PqAuthPlugin: Plugin {
       let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(
         relyingPartyIdentifier: args.rpId
       )
-      let request = provider.createCredentialAssertionRequest(challenge: challengeData)
+      let request = provider.createCredentialAssertionRequest(challenge: validated.challenge)
       request.userVerificationPreference = Self.mapUserVerification(args.userVerification)
-      if let allowed = args.allowCredentials, !allowed.isEmpty {
-        request.allowedCredentials = allowed.compactMap { descriptor in
-          guard let idData = Data(base64UrlEncoded: descriptor.id) else {
-            return nil
-          }
-          return ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: idData)
+      if !validated.allowedCredentialIds.isEmpty {
+        request.allowedCredentials = validated.allowedCredentialIds.map { idData in
+          ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: idData)
         }
       }
 
@@ -221,13 +217,8 @@ final class PqAuthPlugin: Plugin {
     activeAuthorizationController = nil
     return pending
   }
-}
 
-@available(iOS 16.0, macOS 13.0, *)
-extension PqAuthPlugin: ASWebAuthenticationPresentationContextProviding {
-  public func presentationAnchor(
-    for session: ASWebAuthenticationSession
-  ) -> ASPresentationAnchor {
+  private func activePresentationAnchor() -> ASPresentationAnchor {
     #if canImport(UIKit)
     if let anchor = manager.viewController?.viewIfLoaded?.window {
       return anchor
@@ -243,21 +234,20 @@ extension PqAuthPlugin: ASWebAuthenticationPresentationContextProviding {
 }
 
 @available(iOS 16.0, macOS 13.0, *)
+extension PqAuthPlugin: ASWebAuthenticationPresentationContextProviding {
+  public func presentationAnchor(
+    for session: ASWebAuthenticationSession
+  ) -> ASPresentationAnchor {
+    activePresentationAnchor()
+  }
+}
+
+@available(iOS 16.0, macOS 13.0, *)
 extension PqAuthPlugin: ASAuthorizationControllerPresentationContextProviding {
   public func presentationAnchor(
     for controller: ASAuthorizationController
   ) -> ASPresentationAnchor {
-    #if canImport(UIKit)
-    if let anchor = manager.viewController?.viewIfLoaded?.window {
-      return anchor
-    }
-    return UIApplication.shared.connectedScenes
-      .compactMap { $0 as? UIWindowScene }
-      .flatMap { $0.windows }
-      .first { $0.isKeyWindow } ?? UIWindow()
-    #elseif canImport(AppKit)
-    return NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first ?? NSWindow()
-    #endif
+    activePresentationAnchor()
   }
 }
 
@@ -328,6 +318,8 @@ extension PqAuthPlugin: ASAuthorizationControllerDelegate {
         invoke.reject("Passkey credential already registered", code: "duplicate_credential")
         return
       case .notHandled, .unknown:
+        // Note: Apple also reports .notHandled/.unknown when the `webcredentials:`
+        // associated-domains entitlement is missing or unverified for the RP ID.
         invoke.reject("No matching passkey credential found", code: "no_matching_credential")
         return
       default:

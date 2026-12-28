@@ -328,6 +328,21 @@ impl<C: IosMobileChannel> NativePasskeyProvider for IosPasskeyProvider<C> {
     }
 }
 
+/// Converts a Tauri mobile plugin rejection (`ErrorResponse`) into a
+/// structured [`IosChannelError`] while preserving the Swift error code.
+#[must_use]
+pub fn ios_channel_error_from_rejected(
+    code: Option<String>,
+    message: Option<String>,
+) -> IosChannelError {
+    IosChannelError::new(
+        code.filter(|c| !c.is_empty()).unwrap_or_else(|| "platform_error".to_owned()),
+        message
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "iOS plugin command rejected".to_owned()),
+    )
+}
+
 /// Tauri 2 iOS `PluginHandle` wrapper implementing [`IosMobileChannel`].
 #[cfg(all(feature = "tauri-plugin", target_os = "ios"))]
 pub struct TauriIosMobileChannel<R: tauri::Runtime>(tauri::plugin::PluginHandle<R>);
@@ -348,8 +363,13 @@ impl<R: tauri::Runtime> IosMobileChannel for TauriIosMobileChannel<R> {
         command: &str,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, IosChannelError> {
-        self.0
-            .run_mobile_plugin::<serde_json::Value>(command, payload.clone())
-            .map_err(|err| IosChannelError::new("platform_error", err.to_string()))
+        self.0.run_mobile_plugin::<serde_json::Value>(command, payload.clone()).map_err(|err| {
+            match err {
+                tauri::plugin::mobile::PluginInvokeError::InvokeRejected(resp) => {
+                    ios_channel_error_from_rejected(resp.code, resp.message)
+                }
+                other => IosChannelError::new("platform_error", other.to_string()),
+            }
+        })
     }
 }

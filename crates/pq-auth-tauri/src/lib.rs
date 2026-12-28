@@ -33,7 +33,7 @@ pub use ios_bridge::{
     IOS_COMMAND_AUTHENTICATE_PASSKEY, IOS_COMMAND_CHECK_PASSKEY_AVAILABILITY,
     IOS_COMMAND_REGISTER_PASSKEY, IOS_COMMAND_START_WEB_AUTH, IosChannelError, IosMobileChannel,
     IosPasskeyAvailabilityResponse, IosPasskeyProvider, IosSystemBrowserAuth,
-    IosWebAuthSessionRequest, IosWebAuthSessionResponse,
+    IosWebAuthSessionRequest, IosWebAuthSessionResponse, ios_channel_error_from_rejected,
 };
 pub use origin::OriginAllowlist;
 pub use pq_auth_native::{
