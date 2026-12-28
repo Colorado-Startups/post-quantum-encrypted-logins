@@ -686,4 +686,85 @@ describe("PQ-12 unified router & lifecycle unit tests", () => {
     expect((rawDb.prepare("SELECT COUNT(*) AS n FROM federation_auth_codes").get() as { n: number }).n).toBe(1);
     expect((rawDb.prepare("SELECT COUNT(*) AS n FROM email_suppressions").get() as { n: number }).n).toBe(1);
   });
+
+  it("inherits coreAuth custom session cookie names for auto-enabled accountLifecycle and mounts path-based federation issuers", async () => {
+    const { db } = createTestSqliteDb();
+    const dsa = await generateMlDsa65KeyPair();
+    const env: D1AuthEnv = { DB: db, PASSWORD_PEPPER: TEST_PEPPER };
+    let verifyToken = "";
+
+    const router = createPqAuthRouter({
+      coreAuth: {
+        sessionCookieName: "member_session",
+        loggedInCookieName: "member_logged_in",
+        onSendAuthEmail: (d) => {
+          verifyToken = d.token;
+        },
+      },
+      federation: {
+        issuer: `${ORIGIN}/tenant`,
+        allowedAudiences: ["https://app.example.org"],
+        keyring: {
+          active: { kid: "f1", privateKey: dsa.privateKey, publicKey: dsa.publicKey },
+          verifyKeys: [{ kid: "f1", publicKey: dsa.publicKey }],
+        },
+      },
+    });
+
+    // Core-only custom cookie flows cleanly into auto-enabled account export.
+    const sameOrigin = {
+      "Content-Type": "application/json",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin",
+      "CF-Connecting-IP": "203.0.113.9",
+    };
+    const joinRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/join`, {
+        method: "POST",
+        headers: sameOrigin,
+        body: JSON.stringify({ email: "cookie-inherit@example.org" }),
+      }),
+      env,
+    );
+    expect(joinRes.status).toBe(200);
+    const verifyRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: sameOrigin,
+        body: JSON.stringify({ token: verifyToken, purpose: "magic_login" }),
+      }),
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const cookieHeader = verifyRes.headers
+      .getSetCookie()
+      .find((c) => c.startsWith("member_session="))
+      ?.split(";")[0];
+    expect(cookieHeader).toBeTruthy();
+
+    const exportRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/account/export`, {
+        headers: { Cookie: cookieHeader! },
+      }),
+      env,
+    );
+    expect(exportRes.status).toBe(200);
+    expect(((await exportRes.json()) as { member: { email: string } }).member.email).toBe(
+      "cookie-inherit@example.org",
+    );
+
+    // Path-based federation issuer serves discovery and advertised jwks_uri under /tenant.
+    const discRes = await router.fetch(
+      new Request(`${ORIGIN}/tenant/.well-known/openid-configuration`),
+      env,
+    );
+    expect(discRes.status).toBe(200);
+    const disc = (await discRes.json()) as { jwks_uri: string; token_endpoint: string };
+    expect(disc.jwks_uri).toBe(`${ORIGIN}/tenant/.well-known/jwks.json`);
+    expect(disc.token_endpoint).toBe(`${ORIGIN}/tenant/api/federation/token`);
+    expect((await router.fetch(new Request(disc.jwks_uri), env)).status).toBe(200);
+    expect(
+      (await router.fetch(new Request(`${ORIGIN}/.well-known/openid-configuration`), env)).status,
+    ).toBe(404);
+  });
 });

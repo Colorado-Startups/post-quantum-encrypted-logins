@@ -307,6 +307,11 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
   // Track dynamic route prefixes for post-static matching.
   let webauthnPrefix: string | null = null;
   let oauthPrefix: string | null = null;
+  let effectiveCoreCookieDefaults: {
+    sessionCookieName?: string | undefined;
+    loggedInCookieName?: string | undefined;
+    secureCookies?: boolean | undefined;
+  } = {};
 
   // 1. Core D1 auth.
   if (coreOpts) {
@@ -325,6 +330,15 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
       ...(config.now !== undefined ? { now: config.now } : {}),
       ...coreOpts,
       routePrefix: defaultCorePrefix,
+    };
+    effectiveCoreCookieDefaults = {
+      ...(merged.sessionCookieName !== undefined
+        ? { sessionCookieName: merged.sessionCookieName }
+        : {}),
+      ...(merged.loggedInCookieName !== undefined
+        ? { loggedInCookieName: merged.loggedInCookieName }
+        : {}),
+      ...(merged.secureCookies !== undefined ? { secureCookies: merged.secureCookies } : {}),
     };
     const core = createD1AuthHandlers(merged);
     handlers.coreAuth = core;
@@ -353,13 +367,21 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
       "accountLifecycle.routePrefix",
     );
     const merged: AccountLifecycleHandlerOptions = {
-      ...(config.sessionCookieName !== undefined
-        ? { sessionCookieName: config.sessionCookieName }
-        : {}),
-      ...(config.loggedInCookieName !== undefined
-        ? { loggedInCookieName: config.loggedInCookieName }
-        : {}),
-      ...(config.secureCookies !== undefined ? { secureCookies: config.secureCookies } : {}),
+      ...(effectiveCoreCookieDefaults.sessionCookieName !== undefined
+        ? { sessionCookieName: effectiveCoreCookieDefaults.sessionCookieName }
+        : config.sessionCookieName !== undefined
+          ? { sessionCookieName: config.sessionCookieName }
+          : {}),
+      ...(effectiveCoreCookieDefaults.loggedInCookieName !== undefined
+        ? { loggedInCookieName: effectiveCoreCookieDefaults.loggedInCookieName }
+        : config.loggedInCookieName !== undefined
+          ? { loggedInCookieName: config.loggedInCookieName }
+          : {}),
+      ...(effectiveCoreCookieDefaults.secureCookies !== undefined
+        ? { secureCookies: effectiveCoreCookieDefaults.secureCookies }
+        : config.secureCookies !== undefined
+          ? { secureCookies: config.secureCookies }
+          : {}),
       ...(config.rateLimitFailClosed !== undefined
         ? { rateLimitFailClosed: config.rateLimitFailClosed }
         : {}),
@@ -573,6 +595,14 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
 
   // 7. Cross-origin ML-DSA-65 federation & minimal OIDC IdP.
   if (federationOpts) {
+    let issuerBasePath = "";
+    try {
+      const parsedIssuer = new URL(federationOpts.issuer);
+      const rawPath = normalizePathname(parsedIssuer.pathname);
+      issuerBasePath = rawPath === "/" ? "" : rawPath;
+    } catch {
+      issuerBasePath = "";
+    }
     const fedPrefix = normalizeRoutePrefix(
       federationOpts.routePrefix ?? "/api/federation",
       "federation.routePrefix",
@@ -581,6 +611,11 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
       federationOpts.jwksPath ?? "/.well-known/jwks.json",
       "federation.jwksPath",
     );
+    const mountFedPrefix = issuerBasePath ? joinPrefix(issuerBasePath, fedPrefix) : fedPrefix;
+    const mountJwksPath = issuerBasePath ? joinPrefix(issuerBasePath, jwksPath) : jwksPath;
+    const mountDiscoveryPath = issuerBasePath
+      ? joinPrefix(issuerBasePath, "/.well-known/openid-configuration")
+      : "/.well-known/openid-configuration";
     const merged: FederationIdpHandlerOptions = {
       ...(config.sessionCookieName !== undefined
         ? { sessionCookieName: config.sessionCookieName }
@@ -596,23 +631,23 @@ export function createPqAuthRouter(config: PqAuthRouterConfig = {}): PqAuthRoute
     };
     const federation = createFederationIdpHandlers(merged);
     handlers.federation = federation;
-    register("/.well-known/openid-configuration", "GET", () =>
+    register(mountDiscoveryPath, "GET", () =>
       federation.handleOpenIdConfiguration(),
     );
-    register(jwksPath, "GET", () => federation.handleJwks());
-    register(joinPrefix(fedPrefix, "/assertion"), "POST", (req, env) =>
+    register(mountJwksPath, "GET", () => federation.handleJwks());
+    register(joinPrefix(mountFedPrefix, "/assertion"), "POST", (req, env) =>
       federation.handleIssueAssertion(req, env),
     );
-    register(joinPrefix(fedPrefix, "/authorize"), "GET", (req, env) =>
+    register(joinPrefix(mountFedPrefix, "/authorize"), "GET", (req, env) =>
       federation.handleAuthorizeGet(req, env),
     );
-    register(joinPrefix(fedPrefix, "/authorize"), "POST", (req, env) =>
+    register(joinPrefix(mountFedPrefix, "/authorize"), "POST", (req, env) =>
       federation.handleAuthorize(req, env),
     );
-    register(joinPrefix(fedPrefix, "/token"), "POST", (req, env) =>
+    register(joinPrefix(mountFedPrefix, "/token"), "POST", (req, env) =>
       federation.handleToken(req, env),
     );
-    register(joinPrefix(fedPrefix, "/userinfo"), "GET", (req, env) =>
+    register(joinPrefix(mountFedPrefix, "/userinfo"), "GET", (req, env) =>
       federation.handleUserInfo(req, env),
     );
   }
