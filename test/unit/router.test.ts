@@ -767,4 +767,152 @@ describe("PQ-12 unified router & lifecycle unit tests", () => {
       (await router.fetch(new Request(`${ORIGIN}/.well-known/openid-configuration`), env)).status,
     ).toBe(404);
   });
+
+  it("includes issuer pathname prefix in authorizeAction for path-based OIDC consent forms (#56)", async () => {
+    const { db } = createTestSqliteDb();
+    const dsa = await generateMlDsa65KeyPair();
+    const env: D1AuthEnv = { DB: db, PASSWORD_PEPPER: TEST_PEPPER };
+    let verifyToken = "";
+
+    const clientRedirect = "https://rp.example.org/callback";
+    const challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    const buildRouter = (issuer: string, authorizeAction?: string) =>
+      createPqAuthRouter({
+        coreAuth: {
+          onSendAuthEmail: (d) => {
+            verifyToken = d.token;
+          },
+        },
+        federation: {
+          issuer,
+          allowedAudiences: ["rp-client"],
+          clients: [
+            {
+              clientId: "rp-client",
+              redirectUris: [clientRedirect],
+              allowedScopes: ["openid", "profile", "email"],
+            },
+          ],
+          ...(authorizeAction !== undefined ? { authorizeAction } : {}),
+          keyring: {
+            active: { kid: "f1", privateKey: dsa.privateKey, publicKey: dsa.publicKey },
+            verifyKeys: [{ kid: "f1", publicKey: dsa.publicKey }],
+          },
+        },
+      });
+
+    const tenantRouter = buildRouter(`${ORIGIN}/tenant/`);
+    const sameOrigin = {
+      "Content-Type": "application/json",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin",
+      "CF-Connecting-IP": "203.0.113.10",
+    };
+
+    expect(
+      (
+        await tenantRouter.fetch(
+          new Request(`${ORIGIN}/api/auth/join`, {
+            method: "POST",
+            headers: sameOrigin,
+            body: JSON.stringify({ email: "tenant-consent@example.org" }),
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(200);
+    const verifyRes = await tenantRouter.fetch(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: sameOrigin,
+        body: JSON.stringify({ token: verifyToken, purpose: "magic_login" }),
+      }),
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const sessionCookie = verifyRes.headers
+      .getSetCookie()
+      .find((c) => c.startsWith("cs_session="))
+      ?.split(";")[0];
+    expect(sessionCookie).toBeTruthy();
+
+    const query = new URLSearchParams({
+      response_type: "code",
+      client_id: "rp-client",
+      redirect_uri: clientRedirect,
+      scope: "openid email",
+      state: "xyz-state",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+
+    const consentRes = await tenantRouter.fetch(
+      new Request(`${ORIGIN}/tenant/api/federation/authorize?${query.toString()}`, {
+        headers: { Cookie: sessionCookie! },
+      }),
+      env,
+    );
+    expect(consentRes.status).toBe(200);
+    const html = await consentRes.text();
+    expect(html).toContain('<form method="post" action="/tenant/api/federation/authorize">');
+
+    // Submitting the form target approves and redirects with code + state.
+    const approveBody = new URLSearchParams({
+      response_type: "code",
+      response_mode: "redirect",
+      client_id: "rp-client",
+      redirect_uri: clientRedirect,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      scope: "openid email",
+      state: "xyz-state",
+      decision: "approve",
+    });
+    const postRes = await tenantRouter.fetch(
+      new Request(`${ORIGIN}/tenant/api/federation/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: sessionCookie!,
+        },
+        body: approveBody.toString(),
+      }),
+      env,
+    );
+    expect(postRes.status).toBe(302);
+    const location = new URL(postRes.headers.get("Location")!);
+    expect(location.origin + location.pathname).toBe(clientRedirect);
+    expect(location.searchParams.get("code")).toBeTruthy();
+    expect(location.searchParams.get("state")).toBe("xyz-state");
+
+    // Root issuers keep /api/federation/authorize without double slashes.
+    for (const rootIssuer of [ORIGIN, `${ORIGIN}/`]) {
+      const rootRouter = buildRouter(rootIssuer);
+      const res = await rootRouter.fetch(
+        new Request(`${ORIGIN}/api/federation/authorize?${query.toString()}`, {
+          headers: { Cookie: sessionCookie! },
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('<form method="post" action="/api/federation/authorize">');
+    }
+
+    // Explicit authorizeAction override takes precedence.
+    const overrideRouter = buildRouter(`${ORIGIN}/tenant`, "/custom/authorize");
+    const overrideRes = await overrideRouter.fetch(
+      new Request(`${ORIGIN}/tenant/api/federation/authorize?${query.toString()}`, {
+        headers: { Cookie: sessionCookie! },
+      }),
+      env,
+    );
+    expect(overrideRes.status).toBe(200);
+    expect(await overrideRes.text()).toContain('<form method="post" action="/custom/authorize">');
+
+    // Protocol-relative issuer pathname is rejected.
+    expect(() => buildRouter(`${ORIGIN}//evil`)).toThrow(/must not start with \/\//);
+  });
 });

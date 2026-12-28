@@ -26,6 +26,7 @@ import {
   replaceMemberRecoveryCodes,
   requireStepUp,
   rotateMemberTotpEnvelope,
+  rotateTotpEnvelopesBatch,
   verifyMemberTotp,
 } from "../../packages/totp/index.js";
 
@@ -671,5 +672,154 @@ describe("PQ-4 encrypted TOTP & recovery codes D1 store (workerd)", () => {
       .first<{ verified_at: string | null }>();
     expect(factor?.verified_at).toBeNull();
     expect(await countRemainingRecoveryCodes(env.DB, memberId)).toBe(0);
+  });
+
+  it("batch-rotates D1 TOTP envelopes across mixed kids while preserving verification and isolating bad rows", async () => {
+    const k1 = await generateMlKem768KeyPair(true);
+    const k2 = await generateMlKem768KeyPair(true);
+    const ts = 1_700_000_000;
+    const now = new Date(ts * 1000);
+
+    const join = async (email: string) => {
+      const joined = await joinMember(env.DB, { email }, { now });
+      if (!joined.created) throw new Error(`Expected member for ${email}`);
+      return joined.memberId;
+    };
+
+    const m1 = await join("rot1@example.org");
+    const m2 = await join("rot2@example.org");
+    const m3 = await join("rot3@example.org");
+    const mBad = await join("rotbad@example.org");
+
+    const e1 = await enrollMemberTotp(env.DB, {
+      memberId: m1,
+      accountName: "rot1@example.org",
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v1", publicKey: k1.publicKey },
+      now,
+    });
+    const e2 = await enrollMemberTotp(env.DB, {
+      memberId: m2,
+      accountName: "rot2@example.org",
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v1", publicKey: k1.publicKey },
+      now,
+    });
+    const e3 = await enrollMemberTotp(env.DB, {
+      memberId: m3,
+      accountName: "rot3@example.org",
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v2", publicKey: k2.publicKey },
+      now,
+    });
+    await enrollMemberTotp(env.DB, {
+      memberId: mBad,
+      accountName: "rotbad@example.org",
+      issuer: "PQ Test",
+      recipient: { kid: "kem-v1", publicKey: k1.publicKey },
+      now,
+    });
+
+    for (const [id, secret, kid, priv] of [
+      [m1, e1.secretBase32, "kem-v1", k1.privateKey],
+      [m2, e2.secretBase32, "kem-v1", k1.privateKey],
+      [m3, e3.secretBase32, "kem-v2", k2.privateKey],
+    ] as const) {
+      const code = (await generateTotpCode(secret, { timestampSeconds: ts })).code;
+      const conf = await confirmMemberTotp(env.DB, {
+        memberId: id,
+        code,
+        keyring: [{ kid, privateKey: priv }],
+        timestampSeconds: ts,
+        now,
+      });
+      expect(conf.confirmed).toBe(true);
+    }
+
+    await env.DB.prepare("UPDATE member_totp_factors SET encrypted_secret = ? WHERE member_id = ?")
+      .bind("corrupt-envelope", mBad)
+      .run();
+
+    // Rotate in 2-row pages across all 4 rows.
+    const page1 = await rotateTotpEnvelopesBatch(
+      env.DB,
+      [{ kid: "kem-v1", privateKey: k1.privateKey }],
+      {
+        newRecipient: { kid: "kem-v2", publicKey: k2.publicKey },
+        batchSize: 2,
+        maxBatches: 1,
+        now: new Date((ts + 10) * 1000),
+      },
+    );
+    expect(page1.done).toBe(false);
+    expect(page1.nextCursor).not.toBeNull();
+
+    // Mid-rotation: dual keyring verifies all three healthy members.
+    for (const [id, secret] of [
+      [m1, e1.secretBase32],
+      [m2, e2.secretBase32],
+      [m3, e3.secretBase32],
+    ] as const) {
+      const code = (await generateTotpCode(secret, { timestampSeconds: ts + 30 })).code;
+      expect(
+        (
+          await verifyMemberTotp(env.DB, {
+            memberId: id,
+            code,
+            keyring: [
+              { kid: "kem-v2", privateKey: k2.privateKey },
+              { kid: "kem-v1", privateKey: k1.privateKey },
+            ],
+            timestampSeconds: ts + 30,
+          })
+        ).valid,
+      ).toBe(true);
+    }
+
+    const page2 = await rotateTotpEnvelopesBatch(
+      env.DB,
+      [{ kid: "kem-v1", privateKey: k1.privateKey }],
+      {
+        newRecipient: { kid: "kem-v2", publicKey: k2.publicKey },
+        batchSize: 2,
+        maxBatches: 1,
+        cursor: page1.nextCursor,
+        now: new Date((ts + 40) * 1000),
+      },
+    );
+    expect(page2.done).toBe(true);
+    expect(page2.nextCursor).toBeNull();
+
+    expect(page1.rotated + page2.rotated).toBe(2);
+    expect(page1.skipped + page2.skipped).toBe(1);
+    expect(page1.failed + page2.failed).toBe(1);
+    expect([...page1.failures, ...page2.failures]).toEqual([
+      { memberId: mBad, kid: null, reason: "MALFORMED_ENVELOPE" },
+    ]);
+
+    // Idempotent re-run after retiring kem-v1.
+    const rerun = await rotateTotpEnvelopesBatch(env.DB, [], {
+      newRecipient: { kid: "kem-v2", publicKey: k2.publicKey },
+    });
+    expect(rerun).toMatchObject({ scanned: 4, rotated: 0, skipped: 3, failed: 1, done: true });
+
+    // Post-retirement: kem-v2 alone verifies all three healthy members.
+    for (const [id, secret] of [
+      [m1, e1.secretBase32],
+      [m2, e2.secretBase32],
+      [m3, e3.secretBase32],
+    ] as const) {
+      const code = (await generateTotpCode(secret, { timestampSeconds: ts + 60 })).code;
+      expect(
+        (
+          await verifyMemberTotp(env.DB, {
+            memberId: id,
+            code,
+            keyring: [{ kid: "kem-v2", privateKey: k2.privateKey }],
+            timestampSeconds: ts + 60,
+          })
+        ).valid,
+      ).toBe(true);
+    }
   });
 });
