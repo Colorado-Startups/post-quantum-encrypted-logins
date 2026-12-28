@@ -4,6 +4,7 @@
 #   BASE and HEAD given and both resolve: BASE..HEAD, the pull request's own
 #     commits, including any secret deleted by a later commit.
 #   otherwise: every ancestor of HEAD (default HEAD), covering push history.
+#   Merge commits (including merge-conflict resolutions) are scanned via `-m`.
 #
 # Usage:  GITLEAKS=<binary> bash tools/secret_scan.sh REPO [BASE] [HEAD]
 #         GITLEAKS=<binary> bash tools/secret_scan.sh --self-test
@@ -30,7 +31,7 @@ scan() {
     echo "Scanning every ancestor of $head."
   fi
   rc=0
-  "$GITLEAKS" git --no-banner --redact --verbose --exit-code 7 --log-opts="$range" "$repo" || rc=$?
+  "$GITLEAKS" git --no-banner --redact --verbose --exit-code 7 --log-opts="-m $range" "$repo" || rc=$?
   case "$rc" in
     0) return 0 ;;
     7) return 1 ;;
@@ -40,7 +41,7 @@ scan() {
 
 # Throwaway repo self-test with a fake key built at runtime (never committed).
 self_test() {
-  local wrong=0 t c0 c1 c3 rc
+  local wrong=0 t c0 c1 c3 cm_base cm_pr cm_clean cm_secret cm_secret_del rc
   t="$(mktemp -d "${TMPDIR:-/tmp}/secret-scan-selftest.XXXXXX")" || { echo "  FAIL could not make a temp dir"; return 1; }
   fake() { printf 'gh = "ghp_%s%s%s%s"\n' 7Gq2Lm9Xa1 Rt5Wz3Kp8B n4Vc6Yh0Ju2 Ed5Fs > "$t/$1"; }
   (
@@ -70,6 +71,34 @@ self_test() {
   git -C "$t" checkout -q main && git -C "$t" merge -q --no-ff -m merge pr \
     || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
   want "a push to main reads main's whole history" 1 "" ""
+  git -C "$t" checkout -q -b conflict-base "$c0" && echo "base resolution" > "$t/conflict.txt" \
+    && git -C "$t" add conflict.txt && git -C "$t" commit -qm "conflict base" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  cm_base="$(git -C "$t" rev-parse HEAD)"
+  git -C "$t" checkout -q -b conflict-pr "$c0" && echo "pr resolution" > "$t/conflict.txt" \
+    && git -C "$t" add conflict.txt && git -C "$t" commit -qm "conflict pr" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  cm_pr="$(git -C "$t" rev-parse HEAD)"
+  git -C "$t" checkout -q -b conflict-clean "$cm_pr" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  git -C "$t" merge -q --no-ff conflict-base >/dev/null 2>&1 || true
+  echo "clean resolution" > "$t/conflict.txt" && git -C "$t" add conflict.txt \
+    && git -C "$t" commit -qm "resolve conflict cleanly" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  cm_clean="$(git -C "$t" rev-parse HEAD)"
+  want "a clean merge-conflict resolution passes" 0 "$cm_base" "$cm_clean"
+  git -C "$t" checkout -q -b conflict-secret "$cm_pr" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  git -C "$t" merge -q --no-ff conflict-base >/dev/null 2>&1 || true
+  fake conflict.txt && git -C "$t" add conflict.txt \
+    && git -C "$t" commit -qm "resolve conflict with secret" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  cm_secret="$(git -C "$t" rev-parse HEAD)"
+  want "a secret introduced in a merge-conflict resolution fails" 1 "$cm_base" "$cm_secret"
+  git -C "$t" rm -q conflict.txt && git -C "$t" commit -qm "remove conflict secret" \
+    || { echo "  FAIL setup"; rm -rf "$t"; return 1; }
+  cm_secret_del="$(git -C "$t" rev-parse HEAD)"
+  want "a secret in a merge-conflict resolution fails even if later deleted" 1 "$cm_base" "$cm_secret_del"
   rc=0; GITLEAKS="" scan "$t" "$c0" "$c1" >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 2 ]; then echo "  OK   an unset scanner is a usage error: exit 2"; else echo "  FAIL an unset scanner: exit $rc, expected 2"; wrong=$((wrong + 1)); fi
   local stub

@@ -355,9 +355,7 @@ impl PublicKeyCredentialCreationOptionsJson {
         validate_base64url_non_empty(&self.challenge, "challenge", true)?;
         validate_rp_id(&self.rp.id)?;
         validate_display_field(&self.rp.name, "rp.name")?;
-        validate_base64url_non_empty(&self.user.id, "user.id", true)?;
-        let decoded_user_id = decode_base64url_canonical(&self.user.id)
-            .ok_or_else(|| PasskeyError::InvalidOptions("user.id is invalid".into()))?;
+        let decoded_user_id = validate_base64url_non_empty(&self.user.id, "user.id", true)?;
         if decoded_user_id.is_empty() || decoded_user_id.len() > MAX_USER_HANDLE_BYTES {
             return Err(PasskeyError::InvalidOptions("user.id exceeds 64 bytes".into()));
         }
@@ -588,7 +586,7 @@ fn validate_base64url_non_empty(
     value: &str,
     field: &str,
     is_option: bool,
-) -> Result<(), PasskeyError> {
+) -> Result<Vec<u8>, PasskeyError> {
     let err = |msg: String| {
         if is_option {
             PasskeyError::InvalidOptions(msg)
@@ -599,10 +597,8 @@ fn validate_base64url_non_empty(
     if value.is_empty() || value.len() > MAX_WEBAUTHN_PAYLOAD_BYTES {
         return Err(err(format!("{field} length is invalid")));
     }
-    if decode_base64url_canonical(value).is_none() {
-        return Err(err(format!("{field} is not canonical unpadded base64url")));
-    }
-    Ok(())
+    decode_base64url_canonical(value)
+        .ok_or_else(|| err(format!("{field} is not canonical unpadded base64url")))
 }
 
 fn validate_display_field(value: &str, field: &str) -> Result<(), PasskeyError> {

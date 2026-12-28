@@ -12,9 +12,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
-- **Native passkey & mobile browser bridges (`PQ-10`)**: Added `NativePasskeyProvider`, WebAuthn L3 DTOs (`COSE -49/-48/-50` ahead of `EdDSA`/`ES256`), `SystemBrowserAuth`, `LoopbackSystemBrowserAuth`, and `SessionManager::start_login_with_browser_auth` in `#![forbid(unsafe_code)]` `crates/pq-auth-native/src/passkey.rs`; added the Tauri Mobile Swift plugin (`crates/pq-auth-tauri/ios/`) and Rust adapter (`crates/pq-auth-tauri/src/ios_bridge.rs`) for `ASWebAuthenticationSession` and `ASAuthorizationController`; added the cfg-gated Windows Hello `webauthn.dll` bridge (`crates/pq-auth-tauri/src/windows_passkey.rs`) using `LOAD_LIBRARY_SEARCH_SYSTEM32` and isolated RAII FFI; added shared WebAuthn DTO contract fixtures (`test/shared/webauthn-dto-vectors.json`) verified in both Vitest and Rust tests; and documented entitlements, Universal Links AASA, Windows Hello prerequisites, and manual verification checklists in `docs/native-platforms.md`.
+- **Native passkey & mobile browser bridges (`PQ-10`, [#62](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/62))**: Added `NativePasskeyProvider`, WebAuthn L3 DTOs (`COSE -49/-48/-50` ahead of `EdDSA`/`ES256`), `SystemBrowserAuth`, `LoopbackSystemBrowserAuth`, and `SessionManager::start_login_with_browser_auth` in `#![forbid(unsafe_code)]` `crates/pq-auth-native/src/passkey.rs`; added the Tauri Mobile Swift plugin (`crates/pq-auth-tauri/ios/`) and Rust adapter (`crates/pq-auth-tauri/src/ios_bridge.rs`) for `ASWebAuthenticationSession` and `ASAuthorizationController`; added the cfg-gated Windows Hello `webauthn.dll` bridge (`crates/pq-auth-tauri/src/windows_passkey.rs`) using `LOAD_LIBRARY_SEARCH_SYSTEM32` and isolated RAII FFI; added shared WebAuthn DTO contract fixtures (`test/shared/webauthn-dto-vectors.json`) verified in both Vitest and Rust tests; and documented entitlements, Universal Links AASA, Windows Hello prerequisites, and manual verification checklists in `docs/native-platforms.md`.
+
+### Fixed
+
+- Avoided double-decoding `user.id` during WebAuthn creation-options validation by returning decoded bytes directly from `validate_base64url_non_empty` in `crates/pq-auth-native/src/passkey.rs`.
+- Clarified iOS `unsafe` isolation (`tauri::ios_plugin_binding!`, `ios_plugin_init`, and `pthread_main_np`), placed the `CFBundleURLTypes` snippet and `prefers_ephemeral_session` note directly under the custom URL scheme fallback section, and fixed capitalization in `docs/native-platforms.md`.
+- Updated dev toolchain dependencies (`@cloudflare/vitest-plugin` `1.11.3`, `typescript` `7.0.2`, `wrangler` `4.173.1`) via [#2](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/2) and synced `examples/cloudflare-worker/package.json`.
+
+### Security
+
+- Scanned merge-commit conflict resolutions in `tools/secret_scan.sh` via `gitleaks git --log-opts="-m ..."` and added regression self-test cases for clean resolutions, secrets introduced in resolutions, and subsequently deleted conflict secrets (`#16`).
 
 ## [0.1.1] - 2026-12-28
 

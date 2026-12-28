@@ -1,6 +1,6 @@
 [package]
 name = "pq-auth-tauri"
-version = "0.1.1"
+version = "0.2.0"
 links = "pq-auth-tauri"
 edition.workspace = true
 rust-version.workspace = true
