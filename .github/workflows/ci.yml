@@ -24,6 +24,8 @@ jobs:
         npm audit --omit=dev --audit-level=high
       standard-paths: |
         packages/**
+        examples/**
+        tools/**
         migrations/**
         test/**
         crates/**
@@ -38,6 +40,7 @@ jobs:
         rustfmt.toml
       standard: |
         npm run test:worker
+        npm run check:pack
         rustup show active-toolchain
         cargo fmt --all -- --check
         cargo clippy --workspace --all-targets --locked -- -D warnings

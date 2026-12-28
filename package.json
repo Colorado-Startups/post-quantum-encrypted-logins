@@ -51,6 +51,7 @@
     "migrations/",
     "LICENSE",
     "README.md",
+    "CHANGELOG.md",
     "SECURITY.md",
     "THREAT-MODEL.md",
     "llms.txt"
@@ -69,6 +70,7 @@
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:worker": "vitest run --project worker",
+    "check:pack": "node tools/check-pack.mjs",
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   },
   "dependencies": {

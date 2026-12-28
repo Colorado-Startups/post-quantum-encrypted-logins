@@ -7,7 +7,8 @@
     "declarationMap": true,
     "sourceMap": true,
     "outDir": "dist",
-    "rootDir": "."
+    "rootDir": ".",
+    "paths": {}
   },
   "include": ["packages/**/*.ts"],
   "exclude": ["**/*.test.ts", "test/**"]

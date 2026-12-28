@@ -146,4 +146,48 @@ describe("architecture contracts", () => {
     );
     expect(ciYaml).toMatch(/standard-paths:\s*\|\s*(?:.*\n)*?\s*migrations\/\*\*/);
   });
+
+  it("ships CHANGELOG.md, isolates example Worker config, and covers examples/tools in CI", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+      files: string[];
+    };
+    expect(pkg.files).toContain("CHANGELOG.md");
+
+    const exampleWranglerRaw = readFileSync(
+      new URL("../../examples/cloudflare-worker/wrangler.jsonc", import.meta.url),
+      "utf8",
+    );
+    expect(exampleWranglerRaw).toContain(`"${REQUIRED_WRANGLER_COMPATIBILITY_FLAG}"`);
+    expect(exampleWranglerRaw).toContain(`"00000000-0000-0000-0000-000000000000"`);
+    expect(exampleWranglerRaw).not.toContain("founders_waitlist");
+
+    const stripped = exampleWranglerRaw
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("//"))
+      .join("\n");
+    const exampleWrangler = JSON.parse(stripped) as {
+      compatibility_flags: string[];
+      observability?: { enabled?: boolean; traces?: { enabled?: boolean } };
+      d1_databases?: Array<{ database_id?: string }>;
+    };
+    expect(exampleWrangler.compatibility_flags).toContain(REQUIRED_WRANGLER_COMPATIBILITY_FLAG);
+    expect(exampleWrangler.observability?.enabled).toBe(true);
+    expect(exampleWrangler.observability?.traces?.enabled).toBe(true);
+    expect(exampleWrangler.d1_databases?.[0]?.database_id).toBe(
+      "00000000-0000-0000-0000-000000000000",
+    );
+
+    const exampleSrc = readFileSync(
+      new URL("../../examples/cloudflare-worker/src/index.ts", import.meta.url),
+      "utf8",
+    );
+    expect(exampleSrc).not.toContain("founders_waitlist");
+
+    const ciYaml = readFileSync(
+      new URL("../../.github/workflows/ci.yml", import.meta.url),
+      "utf8",
+    );
+    expect(ciYaml).toMatch(/standard-paths:\s*\|\s*(?:.*\n)*?\s*examples\/\*\*/);
+    expect(ciYaml).toMatch(/standard-paths:\s*\|\s*(?:.*\n)*?\s*tools\/\*\*/);
+  });
 });

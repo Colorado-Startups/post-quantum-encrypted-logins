@@ -32,9 +32,71 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-11 | `packages/totp/`, `packages/webauthn/`, `packages/cloudflare-d1/` | Done ([#51](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/51)) | TOTP MFA, recovery codes, and session-bound `ML-DSA-65` step-up auth HTTP handlers plus passkey list/delete with atomic last-factor lockout protection (`#18`, `#34`) |
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Done ([#55](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/55)) | Unified Worker auth router, account lifecycle (delete/export), and scheduled cleanup |
 | PQ-13 | `packages/totp/rotation.ts`, `tools/`, `docs/key-rotation.md` | Done ([#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57)) | PQ key generation, batched D1 envelope rotation, edge diagnostics tooling, and key-rotation runbook (`#56`) |
-| PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Next (`P1`) | Runnable Cloudflare Worker example and trusted npm / `crates.io` release pipeline |
+| PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/`, `tools/check-pack.mjs` | Done | Runnable Cloudflare Worker example, `npm pack` subpath/TS smoke test, `CHANGELOG.md`, and trusted npm/`crates.io` release pipeline |
 | PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done ([#50](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/50)) | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
 | PQ-16 | `packages/cloudflare-do/`, `packages/core/` | Planned (`P2`) | Verify 10 ms Cloudflare Workers Free CPU budget and zero-cron DO `alarm()` session sweep compatibility |
+
+## Install
+
+> Note: Public `v0.1.0` tags on npmjs.org and `crates.io` have not been cut yet. Once `v0.1.0` is published via `.github/workflows/release.yml`, install with the snippets below.
+
+### TypeScript / Cloudflare Workers (npm)
+
+Requires Node.js `>=26` (or Cloudflare Workers with `compatibility_flags = ["webcrypto_modern_algorithms"]`).
+
+```bash
+npm install @colorado-startups/post-quantum-encrypted-logins
+```
+
+| Subpath Export | Purpose |
+| --- | --- |
+| `@colorado-startups/post-quantum-encrypted-logins` / `./core` | `ML-DSA-65`, `ML-KEM-768`, `X25519MLKEM768` edge TLS check, constants |
+| `./cloudflare-d1` | D1 auth store, HTTP handlers, account lifecycle, `requireStepUp` |
+| `./cloudflare-do` | Durable Object SQLite (`SqlStorage`) adapter and ordered migrations |
+| `./webauthn` | WebAuthn L3 Passkeys (`COSE -49/-48/-50` with `EdDSA`/`ES256` fallback) |
+| `./totp` | `ML-KEM-768` encrypted TOTP MFA, recovery codes, batched rotation |
+| `./oauth` | Zero-dep WebCrypto OAuth 2.0/OIDC across 15 identity providers |
+| `./ai-connectors` | OAuth 2.1 PKCE/DCR/CIMD AI connectors across 23 AI clients |
+| `./federation` | Cross-origin `ML-DSA-65` assertions, JWKS rotation, minimal OIDC IdP |
+| `./router` | Unified `createPqAuthRouter` / `createPqAuthWorker` + `handleScheduledCleanup` |
+
+### Native Rust (Cargo)
+
+```toml
+[dependencies]
+pq-auth-native = "0.1"
+# Optional OS keychain backends (macOS/iOS Keychain, Windows Credential Manager, Linux Secret Service):
+# pq-auth-native = { version = "0.1", features = ["os-keychain"] }
+```
+
+Before `v0.1.0` is published to `crates.io`, depend on the repository directly via Git:
+
+```toml
+[dependencies]
+pq-auth-native = { git = "https://github.com/Colorado-Startups/post-quantum-encrypted-logins.git", package = "pq-auth-native" }
+```
+
+## Runnable Cloudflare Worker Example
+
+A standalone starter Worker lives in [`examples/cloudflare-worker/`](examples/cloudflare-worker/README.md) with `wrangler.jsonc` (`webcrypto_modern_algorithms`, placeholder D1 and rate-limit bindings, observability enabled), `createPqAuthRouter`, and `handleScheduledCleanup`:
+
+```ts
+import { createPqAuthRouter } from "@colorado-startups/post-quantum-encrypted-logins/router";
+
+const router = createPqAuthRouter({
+  tls: { mode: "observe" },
+  coreAuth: true,
+  accountLifecycle: true,
+  aiConnectors: { issuer: "https://auth.example.org", resource: "https://auth.example.org/mcp" },
+});
+```
+
+```bash
+cd examples/cloudflare-worker
+npm install
+npx wrangler d1 migrations apply DB --local
+npx wrangler dev
+```
 
 ## Cloudflare Workers + D1 Quickstart
 
@@ -79,11 +141,14 @@ npm run typecheck
 npm run build
 npm run test:unit
 npm run test:worker
+npm run check:pack
 npm run check:rust
 ```
 
 ## Docs
 
+- [`examples/cloudflare-worker/README.md`](examples/cloudflare-worker/README.md) for the standalone Cloudflare Worker starter template
+- [`CHANGELOG.md`](CHANGELOG.md) for release history and versioning policy
 - [`AGENTS.md`](AGENTS.md) for contributor and coding-agent rules
 - [`docs/key-rotation.md`](docs/key-rotation.md) for key generation, dual-verify rotation, rollback, and edge diagnostics
 - [`THREAT-MODEL.md`](THREAT-MODEL.md) for trust boundaries, threats, and accepted risks
