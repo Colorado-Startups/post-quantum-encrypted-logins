@@ -180,7 +180,11 @@ function buildProbeUrls(baseUrl, opts) {
   };
 
   if (opts.tlsEndpoint) {
-    if (!opts.tlsEndpoint.startsWith("/") || opts.tlsEndpoint.startsWith("//")) {
+    if (
+      !opts.tlsEndpoint.startsWith("/") ||
+      opts.tlsEndpoint.startsWith("//") ||
+      opts.tlsEndpoint.startsWith("/\\")
+    ) {
       throw new Error("--tls-endpoint must be a relative path starting with a single /");
     }
     probes.tlsEndpoint = `${origin}${opts.tlsEndpoint}`;
@@ -367,7 +371,8 @@ async function validateJwks(doc) {
 
 async function verifyEdgePq(baseUrl, opts) {
   const probes = buildProbeUrls(baseUrl, opts);
-  const isHttps = baseUrl.startsWith("https://");
+  const isHttps = probes.discovery.startsWith("https:");
+  const expectedOrigin = new URL(probes.discovery).origin;
   const errors = [];
   const warnings = [];
   const checks = {};
@@ -387,10 +392,23 @@ async function verifyEdgePq(baseUrl, opts) {
         discErrors.push(`Missing required field "${field}"`);
       }
     }
-    if (typeof doc.jwks_uri === "string") {
-      advertisedJwksUri = doc.jwks_uri;
-      if (advertisedJwksUri !== probes.jwks) {
-        warnings.push(`discovery jwks_uri (${advertisedJwksUri}) differs from probed ${probes.jwks}`);
+    if (typeof doc.jwks_uri === "string" && doc.jwks_uri.length > 0) {
+      try {
+        const parsedJwks = new URL(doc.jwks_uri);
+        if (parsedJwks.origin !== expectedOrigin) {
+          discErrors.push(
+            `jwks_uri origin (${parsedJwks.origin}) does not match discovery origin (${expectedOrigin})`,
+          );
+        } else {
+          advertisedJwksUri = doc.jwks_uri;
+          if (advertisedJwksUri !== probes.jwks) {
+            warnings.push(
+              `discovery jwks_uri (${advertisedJwksUri}) differs from probed ${probes.jwks}`,
+            );
+          }
+        }
+      } catch {
+        discErrors.push(`Invalid jwks_uri "${doc.jwks_uri}"`);
       }
     }
     if (

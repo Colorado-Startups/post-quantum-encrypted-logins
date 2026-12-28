@@ -37,11 +37,12 @@ description = "Allow CryptoKey property references in TOTP test fixtures"
 condition = "AND"
 paths = [
   '^test/unit/totp\.test\.ts$',
+  '^test/unit/totp-rotation\.test\.ts$',
   '^test/worker/totp\.worker\.test\.ts$',
 ]
 regexTarget = "secret"
 regexes = [
-  '^k[12]\.privateKey$',
+  '^k[012]\.privateKey$',
 ]
 
 [[allowlists]]

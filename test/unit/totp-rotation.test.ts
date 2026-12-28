@@ -528,6 +528,15 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
 
     const insecure = runNode([VERIFY_EDGE_SCRIPT, "http://auth.example.org"]);
     expect(insecure.status).toBe(2);
+
+    const backslashEndpoint = runNode([
+      VERIFY_EDGE_SCRIPT,
+      "--dry-run",
+      "https://auth.example.org",
+      "--tls-endpoint",
+      "/\\evil.example.org",
+    ]);
+    expect(backslashEndpoint.status).toBe(2);
   });
 
   it("validates a path-based loopback issuer and flags leaked private fields or classical TLS", async () => {
@@ -540,7 +549,7 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
       new Uint8Array(await crypto.subtle.exportKey("raw-public" as "raw", pair.publicKey)),
     ).toString("base64url");
 
-    let mode: "valid" | "leaked-priv" | "classical" = "valid";
+    let mode: "valid" | "leaked-priv" | "classical" | "cross-origin-jwks" = "valid";
     let baseOrigin = "";
 
     const server = http.createServer((req, res) => {
@@ -557,7 +566,10 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
             issuer: `${baseOrigin}/tenant`,
             authorization_endpoint: `${baseOrigin}/tenant/api/federation/authorize`,
             token_endpoint: `${baseOrigin}/tenant/api/federation/token`,
-            jwks_uri: `${baseOrigin}/tenant/.well-known/jwks.json`,
+            jwks_uri:
+              mode === "cross-origin-jwks"
+                ? "http://127.0.0.1:1/cross-origin-jwks.json"
+                : `${baseOrigin}/tenant/.well-known/jwks.json`,
             id_token_signing_alg_values_supported: ["ML-DSA-65"],
             code_challenge_methods_supported: ["S256"],
           }),
@@ -625,6 +637,15 @@ describe("PQ-13 tools/verify-edge-pq.mjs CLI", () => {
       ]);
       expect(classical.status).toBe(1);
       expect(classical.stdout).toContain("classical:X25519");
+
+      mode = "cross-origin-jwks";
+      const crossOrigin = await runNodeAsync([
+        VERIFY_EDGE_SCRIPT,
+        "--allow-http-loopback",
+        `${baseOrigin}/tenant`,
+      ]);
+      expect(crossOrigin.status).toBe(1);
+      expect(crossOrigin.stdout).toContain("does not match discovery origin");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
