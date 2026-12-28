@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Native passkey & mobile browser bridges (`PQ-10`)**: Added `NativePasskeyProvider`, WebAuthn L3 DTOs (`COSE -49/-48/-50` ahead of `EdDSA`/`ES256`), `SystemBrowserAuth`, `LoopbackSystemBrowserAuth`, and `SessionManager::start_login_with_browser_auth` in `#![forbid(unsafe_code)]` `crates/pq-auth-native/src/passkey.rs`; added the Tauri Mobile Swift plugin (`crates/pq-auth-tauri/ios/`) and Rust adapter (`crates/pq-auth-tauri/src/ios_bridge.rs`) for `ASWebAuthenticationSession` and `ASAuthorizationController`; added the cfg-gated Windows Hello `webauthn.dll` bridge (`crates/pq-auth-tauri/src/windows_passkey.rs`) using `LOAD_LIBRARY_SEARCH_SYSTEM32` and isolated RAII FFI; added shared WebAuthn DTO contract fixtures (`test/shared/webauthn-dto-vectors.json`) verified in both Vitest and Rust tests; and documented entitlements, Universal Links AASA, Windows Hello prerequisites, and manual verification checklists in `docs/native-platforms.md`.
+
 ## [0.1.1] - 2026-12-28
 
 First npmjs.org OIDC Trusted Publishing release of `@colorado-startups/post-quantum-encrypted-logins` (git tag `v0.1.0` and its GitHub Release remain immutable at `d814e098` for existing tarball consumers). Includes the TypeScript Cloudflare Workers + D1 SDK, Durable Object SQLite adapter, Rust native auth core, Tauri 2 IPC bridge, standalone Worker example, and trusted publishing workflow.

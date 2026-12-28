@@ -9,3 +9,5 @@ target/
 *.local
 .DS_Store
 coverage/
+crates/pq-auth-tauri/.tauri/
+crates/pq-auth-tauri/ios/.build/

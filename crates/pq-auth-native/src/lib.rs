@@ -8,8 +8,9 @@
 //! Keychain / Credential Manager / Secret Service backends), and a
 //! `SessionManager` lifecycle coordinator.
 //!
-//! The zero-WebView Tauri 2 IPC bridge lives in `crates/pq-auth-tauri/`.
-//! iOS `ASWebAuthenticationSession` and native OS Passkey dialogs live in PQ-10.
+//! The zero-WebView Tauri 2 IPC bridge lives in `crates/pq-auth-tauri/`,
+//! including the iOS `ASWebAuthenticationSession` / `ASAuthorizationController`
+//! Swift plugin and cfg-gated Windows Hello bridge.
 
 #![forbid(unsafe_code)]
 
@@ -18,12 +19,29 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use subtle::ConstantTimeEq;
 
 pub mod loopback;
+pub mod passkey;
 pub mod pkce;
 pub mod secret_store;
 pub mod session;
 pub mod verifier;
 
 pub use loopback::{LoopbackCallback, LoopbackConfig, LoopbackError, LoopbackServer};
+pub use passkey::{
+    ATTESTATION_NONE, AuthenticationResponseJson, AuthenticationResponsePayload,
+    AuthenticatorSelectionCriteria, BrowserCallbackMode, COSE_ALG_EDDSA, COSE_ALG_ES256,
+    COSE_ALG_ML_DSA_44, COSE_ALG_ML_DSA_65, COSE_ALG_ML_DSA_87, CREDENTIAL_TYPE_PUBLIC_KEY,
+    CoseAlgorithm, DEFAULT_WEBAUTHN_TIMEOUT_MS, LoopbackSystemBrowserAuth,
+    MAX_CREDENTIAL_DESCRIPTORS, MAX_TRANSPORTS, MAX_WEBAUTHN_PAYLOAD_BYTES,
+    MAX_WEBAUTHN_TIMEOUT_MS, MockPasskeyProvider, NativePasskeyProvider, PasskeyError,
+    PubKeyCredParam, PublicKeyCredentialCreationOptionsJson, PublicKeyCredentialDescriptor,
+    PublicKeyCredentialRequestOptionsJson, PublicKeyCredentialRpEntity,
+    PublicKeyCredentialUserEntity, RegistrationResponseJson, RegistrationResponsePayload,
+    ResidentKeyRequirement, SystemBrowserAuth, SystemBrowserAuthOptions, SystemBrowserAuthRequest,
+    SystemBrowserCallback, UserVerificationRequirement, build_authorize_url_for_redirect,
+    build_client_data_json, default_pub_key_cred_params, has_pq_first_order,
+    is_valid_custom_scheme_redirect_uri, is_valid_rfc8252_private_use_scheme,
+    parse_authorization_callback_url, post_quantum_only_pub_key_cred_params, validate_rp_id,
+};
 pub use pkce::{
     AuthorizationSession, AuthorizeUrlParams, NONCE_BYTES, PKCE_CHALLENGE_METHOD_S256,
     PKCE_VERIFIER_BYTES, PkceError, PkcePair, STATE_BYTES, build_authorize_url,

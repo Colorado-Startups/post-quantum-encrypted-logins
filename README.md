@@ -28,7 +28,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-7 | `crates/pq-auth-native/` | Done ([#44](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/44)) | Pure-Rust auth core: `ML-DSA-65` `v2` & OIDC verifier, PKCE `S256` (`Zeroizing<String>`), RFC 8252 `127.0.0.1` loopback server, and cross-language TS/Rust test vectors |
 | PQ-8 | `packages/cloudflare-do/` | Done ([#45](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/45)) | Cloudflare Durable Object SQLite (`SqlStorage`) adapter with full D1 parity, ordered migrations, and strict `founders_waitlist` isolation |
 | PQ-9 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Done ([#46](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/46)) | `SecretStore` trait (`ZeroizeOnDrop`), mock + feature-gated OS keychain backends, `SessionManager`, and zero-WebView Tauri 2 IPC bridge (`pq_auth_*`) with allowlisted HTTPS proxy and zero tokens in JS |
-| PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (`P2`) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
+| PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Done ([#62](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/62)) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
 | PQ-11 | `packages/totp/`, `packages/webauthn/`, `packages/cloudflare-d1/` | Done ([#51](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/51)) | TOTP MFA, recovery codes, and session-bound `ML-DSA-65` step-up auth HTTP handlers plus passkey list/delete with atomic last-factor lockout protection (`#18`, `#34`) |
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Done ([#55](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/55)) | Unified Worker auth router, account lifecycle (delete/export), and scheduled cleanup |
 | PQ-13 | `packages/totp/rotation.ts`, `tools/`, `docs/key-rotation.md` | Done ([#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57)) | PQ key generation, batched D1 envelope rotation, edge diagnostics tooling, and key-rotation runbook (`#56`) |
@@ -231,6 +231,7 @@ npm run check:rust
 - [`examples/cloudflare-worker/README.md`](examples/cloudflare-worker/README.md) for the standalone Cloudflare Worker starter template
 - [`CHANGELOG.md`](CHANGELOG.md) for release history and versioning policy
 - [`AGENTS.md`](AGENTS.md) for contributor and coding-agent rules
+- [`docs/native-platforms.md`](docs/native-platforms.md) for macOS/iOS entitlements, Universal Links AASA, `ASWebAuthenticationSession` / `ASAuthorizationController`, and Windows Hello setup
 - [`docs/key-rotation.md`](docs/key-rotation.md) for key generation, dual-verify rotation, rollback, and edge diagnostics
 - [`THREAT-MODEL.md`](THREAT-MODEL.md) for trust boundaries, threats, and accepted risks
 - [`SECURITY.md`](SECURITY.md) for private vulnerability reporting and key hygiene

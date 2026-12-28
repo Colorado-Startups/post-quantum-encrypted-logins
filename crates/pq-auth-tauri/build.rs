@@ -8,5 +8,5 @@ const COMMANDS: &[&str] = &[
 
 fn main() {
     #[cfg(feature = "tauri-plugin")]
-    tauri_plugin::Builder::new(COMMANDS).build();
+    tauri_plugin::Builder::new(COMMANDS).ios_path("ios").build();
 }

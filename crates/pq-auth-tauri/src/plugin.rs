@@ -12,6 +12,18 @@ use crate::proxy::{AuthenticatedFetchRequest, AuthenticatedFetchResponse};
 /// Managed Tauri plugin state holding the thread-safe auth bridge.
 pub struct PqAuthPluginState(Arc<dyn PqAuthBridgeApi>);
 
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+tauri::ios_plugin_binding!(init_plugin_pq_auth_tauri);
+
+/// Returns the raw Swift plugin initializer symbol for downstream iOS apps
+/// that enable `tauri`'s `wry` feature and call `PluginApi::register_ios_plugin`.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+pub fn ios_plugin_init() -> unsafe fn() -> *const std::ffi::c_void {
+    init_plugin_pq_auth_tauri
+}
+
 async fn run_blocking<T, F>(state: State<'_, PqAuthPluginState>, op: F) -> Result<T, IpcError>
 where
     T: Send + 'static,
