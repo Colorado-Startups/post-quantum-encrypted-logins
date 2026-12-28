@@ -28,12 +28,13 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-7 | `crates/pq-auth-native/` | Done ([#44](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/44)) | Pure-Rust auth core: `ML-DSA-65` `v2` & OIDC verifier, PKCE `S256` (`Zeroizing<String>`), RFC 8252 `127.0.0.1` loopback server, and cross-language TS/Rust test vectors |
 | PQ-8 | `packages/cloudflare-do/` | Done ([#45](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/45)) | Cloudflare Durable Object SQLite (`SqlStorage`) adapter with full D1 parity, ordered migrations, and strict `founders_waitlist` isolation |
 | PQ-9 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Done ([#46](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/46)) | `SecretStore` trait (`ZeroizeOnDrop`), mock + feature-gated OS keychain backends, `SessionManager`, and zero-WebView Tauri 2 IPC bridge (`pq_auth_*`) with allowlisted HTTPS proxy and zero tokens in JS |
-| PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Next (`P2`) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
+| PQ-10 | `crates/pq-auth-native/`, `crates/pq-auth-tauri/` | Planned (`P2`) | Native mobile and platform Passkey bridges (`ASWebAuthenticationSession`, `ASAuthorizationController`, Windows Hello) |
 | PQ-11 | `packages/totp/`, `packages/webauthn/`, `packages/cloudflare-d1/` | Done | TOTP MFA, recovery codes, and session-bound `ML-DSA-65` step-up auth HTTP handlers plus passkey list/delete with atomic last-factor lockout protection (`#18`, `#34`) |
 | PQ-12 | `packages/router/`, `packages/cloudflare-d1/` | Planned (`P1`) | Unified Worker auth router, account lifecycle (delete/export), and scheduled cleanup |
 | PQ-13 | `tools/` / CLI | Planned (`P2`) | PQ key generation, batched D1 envelope rotation, and edge diagnostics tooling |
-| PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Planned (`P2`) | Runnable Cloudflare Worker example and trusted npm / `crates.io` release pipeline |
-| PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
+| PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/` | Planned (`P1`) | Runnable Cloudflare Worker example and trusted npm / `crates.io` release pipeline |
+| PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done ([#50](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/50)) | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
+| PQ-16 | `packages/cloudflare-do/`, `packages/core/` | Planned (`P2`) | Verify 10 ms Cloudflare Workers Free CPU budget and zero-cron DO `alarm()` session sweep compatibility |
 
 ## Cloudflare Workers + D1 Quickstart
 
