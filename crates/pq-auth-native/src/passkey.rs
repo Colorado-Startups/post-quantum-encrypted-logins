@@ -15,9 +15,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::loopback::{LoopbackConfig, LoopbackError, LoopbackServer};
-use crate::pkce::{
-    AuthorizeUrlParams, PKCE_CHALLENGE_METHOD_S256, build_authorize_url, verify_state,
-};
+use crate::pkce::{AuthorizeUrlParams, build_authorize_url_inner, verify_state};
 use crate::session::{BrowserLauncher, SessionError};
 use crate::{decode_base64url_canonical, encode_base64url};
 
@@ -61,25 +59,10 @@ const MAX_RP_ID_LENGTH: usize = 253;
 const MAX_CALLBACK_URL_BYTES: usize = 8_192;
 const MAX_CODE_LENGTH: usize = 1_024;
 const MAX_ERROR_FIELD_LENGTH: usize = 256;
-const MAX_CLIENT_ID_LENGTH: usize = 256;
-const MAX_STATE_LENGTH: usize = 512;
-const MAX_NONCE_LENGTH: usize = 256;
 const MAX_REDIRECT_URI_LENGTH: usize = 512;
-const MAX_SCOPES: usize = 32;
-const MAX_SCOPE_LENGTH: usize = 64;
 const MAX_TRANSPORT_LENGTH: usize = 32;
 const MAX_DISPLAY_LENGTH: usize = 256;
-
-const RESERVED_AUTHORIZE_PARAMS: &[&str] = &[
-    "response_type",
-    "client_id",
-    "redirect_uri",
-    "scope",
-    "code_challenge",
-    "code_challenge_method",
-    "state",
-    "nonce",
-];
+const MAX_USER_HANDLE_BYTES: usize = 64;
 
 const RESERVED_URL_SCHEMES: &[&str] = &[
     "http",
@@ -373,6 +356,11 @@ impl PublicKeyCredentialCreationOptionsJson {
         validate_rp_id(&self.rp.id)?;
         validate_display_field(&self.rp.name, "rp.name")?;
         validate_base64url_non_empty(&self.user.id, "user.id", true)?;
+        let decoded_user_id = decode_base64url_canonical(&self.user.id)
+            .ok_or_else(|| PasskeyError::InvalidOptions("user.id is invalid".into()))?;
+        if decoded_user_id.is_empty() || decoded_user_id.len() > MAX_USER_HANDLE_BYTES {
+            return Err(PasskeyError::InvalidOptions("user.id exceeds 64 bytes".into()));
+        }
         validate_display_field(&self.user.name, "user.name")?;
         validate_display_field(&self.user.display_name, "user.displayName")?;
         if self.pub_key_cred_params.is_empty() {
@@ -594,10 +582,6 @@ fn has_ws_or_control(s: &str) -> bool {
 
 fn has_ascii_control(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x1f || b == 0x7f)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "[::1]" | "localhost")
 }
 
 fn validate_base64url_non_empty(
@@ -881,6 +865,9 @@ pub enum BrowserCallbackMode {
     /// HTTPS Universal Link callback (`ASWebAuthenticationSession.Callback.https` on iOS).
     UniversalLink { redirect_uri: String },
     /// RFC 8252 reverse-DNS private-use URI scheme fallback (mobile).
+    /// Note: bundled `packages/federation/` accepts HTTPS Universal Links and
+    /// loopback HTTP redirects only; use this mode only with external OAuth/OIDC
+    /// authorization servers configured for private-use scheme redirects.
     CustomScheme { scheme: String, redirect_uri: String },
 }
 
@@ -1016,107 +1003,24 @@ pub fn build_authorize_url_for_redirect(
     redirect_uri: &str,
     custom_scheme: Option<&str>,
 ) -> Result<String, SessionError> {
-    let scope_refs: Vec<&str> = request.scopes.iter().map(String::as_str).collect();
-    let Some(scheme) = custom_scheme else {
-        return Ok(build_authorize_url(&AuthorizeUrlParams {
-            authorization_endpoint: &request.authorization_endpoint,
-            client_id: &request.client_id,
-            redirect_uri,
-            scopes: &scope_refs,
-            code_challenge: &request.code_challenge,
-            state: request.state.as_str(),
-            nonce: request.nonce.as_deref().map(String::as_str),
-            extra_params: &[],
-            allow_http_loopback: request.allow_http_loopback,
-        })?);
-    };
-
-    if !is_valid_custom_scheme_redirect_uri(scheme, redirect_uri) {
+    if let Some(scheme) = custom_scheme
+        && !is_valid_custom_scheme_redirect_uri(scheme, redirect_uri)
+    {
         return Err(SessionError::InvalidConfig("invalid custom-scheme redirect_uri".into()));
     }
-    if request.authorization_endpoint.is_empty()
-        || has_ws_or_control(&request.authorization_endpoint)
-        || request.authorization_endpoint.contains('#')
-    {
-        return Err(SessionError::InvalidConfig("invalid authorization_endpoint".into()));
-    }
-    let mut url = Url::parse(&request.authorization_endpoint)
-        .map_err(|_| SessionError::InvalidConfig("authorization_endpoint is malformed".into()))?;
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err(SessionError::InvalidConfig(
-            "authorization_endpoint must not contain credentials or fragments".into(),
-        ));
-    }
-    let Some(host) = url.host_str() else {
-        return Err(SessionError::InvalidConfig("authorization_endpoint missing host".into()));
+    let scope_refs: Vec<&str> = request.scopes.iter().map(String::as_str).collect();
+    let params = AuthorizeUrlParams {
+        authorization_endpoint: &request.authorization_endpoint,
+        client_id: &request.client_id,
+        redirect_uri,
+        scopes: &scope_refs,
+        code_challenge: &request.code_challenge,
+        state: request.state.as_str(),
+        nonce: request.nonce.as_deref().map(String::as_str),
+        extra_params: &[],
+        allow_http_loopback: request.allow_http_loopback,
     };
-    let endpoint_allowed = match url.scheme() {
-        "https" => !host.is_empty(),
-        "http" => request.allow_http_loopback && is_loopback_host(host),
-        _ => false,
-    };
-    if !endpoint_allowed {
-        return Err(SessionError::InvalidConfig("authorization_endpoint must use HTTPS".into()));
-    }
-    if request.client_id.is_empty()
-        || request.client_id.len() > MAX_CLIENT_ID_LENGTH
-        || has_ws_or_control(&request.client_id)
-    {
-        return Err(SessionError::InvalidConfig("invalid client_id".into()));
-    }
-    if request.scopes.is_empty()
-        || request.scopes.len() > MAX_SCOPES
-        || !request.scopes.iter().all(|s| {
-            (1..=MAX_SCOPE_LENGTH).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
-        })
-    {
-        return Err(SessionError::InvalidConfig("invalid scopes".into()));
-    }
-    if !(43..=128).contains(&request.code_challenge.len())
-        || !request
-            .code_challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return Err(SessionError::InvalidConfig("invalid code_challenge".into()));
-    }
-    if request.state.is_empty()
-        || request.state.len() > MAX_STATE_LENGTH
-        || has_ascii_control(request.state.as_str())
-    {
-        return Err(SessionError::InvalidConfig("invalid state".into()));
-    }
-    if let Some(ref nonce) = request.nonce
-        && (nonce.is_empty() || nonce.len() > MAX_NONCE_LENGTH || has_ascii_control(nonce.as_str()))
-    {
-        return Err(SessionError::InvalidConfig("invalid nonce".into()));
-    }
-    for (key, _) in url.query_pairs() {
-        if RESERVED_AUTHORIZE_PARAMS.contains(&key.as_ref()) {
-            return Err(SessionError::InvalidConfig(
-                "authorization_endpoint contains reserved query parameter".into(),
-            ));
-        }
-    }
-
-    let scope_value = request.scopes.join(" ");
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("response_type", "code");
-        query.append_pair("client_id", &request.client_id);
-        query.append_pair("redirect_uri", redirect_uri);
-        query.append_pair("scope", &scope_value);
-        query.append_pair("code_challenge", &request.code_challenge);
-        query.append_pair("code_challenge_method", PKCE_CHALLENGE_METHOD_S256);
-        query.append_pair("state", request.state.as_str());
-        if let Some(ref nonce) = request.nonce {
-            query.append_pair("nonce", nonce.as_str());
-        }
-    }
-
-    Ok(url.into())
+    Ok(build_authorize_url_inner(&params, custom_scheme.is_none())?)
 }
 
 /// Validates and parses an authorization callback URL returned by a platform

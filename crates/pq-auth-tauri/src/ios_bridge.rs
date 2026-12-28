@@ -96,6 +96,11 @@ pub struct IosPasskeyAvailabilityResponse {
 }
 
 /// Structured JSON transport boundary between Rust and the iOS Swift plugin.
+///
+/// **Threading requirement:** synchronous [`IosMobileChannel::invoke_json`]
+/// calls on iOS must run off the main thread (for example inside
+/// `tauri::async_runtime::spawn_blocking`) because the Swift plugin dispatches
+/// UI presentations onto `DispatchQueue.main.async`.
 pub trait IosMobileChannel: Send + Sync {
     /// Invokes a named Swift plugin command with a JSON argument object and
     /// returns the JSON result object.
@@ -148,6 +153,10 @@ impl<C: IosMobileChannel> IosSystemBrowserAuth<C> {
     }
 
     /// Constructs an iOS browser auth adapter using an RFC 8252 private-use URI scheme.
+    ///
+    /// Note: bundled `packages/federation/` accepts HTTPS Universal Links and
+    /// loopback HTTP redirects only. Use this mode only with external OAuth/OIDC
+    /// authorization servers configured for private-use scheme redirects.
     pub fn with_custom_scheme(
         channel: C,
         scheme: impl Into<String>,
@@ -343,7 +352,32 @@ pub fn ios_channel_error_from_rejected(
     )
 }
 
+#[cfg(all(feature = "tauri-plugin", target_os = "ios"))]
+#[allow(unsafe_code)]
+fn is_ios_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_main_np` is a thread-safe Darwin libc function taking no arguments.
+    unsafe { pthread_main_np() != 0 }
+}
+
+#[cfg(all(feature = "tauri-plugin", target_os = "ios"))]
+fn map_tauri_invoke_error(err: tauri::plugin::mobile::PluginInvokeError) -> IosChannelError {
+    match err {
+        tauri::plugin::mobile::PluginInvokeError::InvokeRejected(resp) => {
+            ios_channel_error_from_rejected(resp.code, resp.message)
+        }
+        other => IosChannelError::new("platform_error", other.to_string()),
+    }
+}
+
 /// Tauri 2 iOS `PluginHandle` wrapper implementing [`IosMobileChannel`].
+///
+/// Call [`IosMobileChannel::invoke_json`] from a worker thread (such as
+/// `tauri::async_runtime::spawn_blocking`), or use
+/// [`TauriIosMobileChannel::invoke_json_async`] from async contexts, to avoid
+/// blocking the iOS main queue while Swift presents UI prompts.
 #[cfg(all(feature = "tauri-plugin", target_os = "ios"))]
 pub struct TauriIosMobileChannel<R: tauri::Runtime>(tauri::plugin::PluginHandle<R>);
 
@@ -354,6 +388,19 @@ impl<R: tauri::Runtime> TauriIosMobileChannel<R> {
     pub fn new(handle: tauri::plugin::PluginHandle<R>) -> Self {
         Self(handle)
     }
+
+    /// Asynchronously invokes a Swift plugin command without blocking the iOS
+    /// main thread.
+    pub async fn invoke_json_async(
+        &self,
+        command: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, IosChannelError> {
+        self.0
+            .run_mobile_plugin_async::<serde_json::Value>(command, payload.clone())
+            .await
+            .map_err(map_tauri_invoke_error)
+    }
 }
 
 #[cfg(all(feature = "tauri-plugin", target_os = "ios"))]
@@ -363,13 +410,14 @@ impl<R: tauri::Runtime> IosMobileChannel for TauriIosMobileChannel<R> {
         command: &str,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, IosChannelError> {
-        self.0.run_mobile_plugin::<serde_json::Value>(command, payload.clone()).map_err(|err| {
-            match err {
-                tauri::plugin::mobile::PluginInvokeError::InvokeRejected(resp) => {
-                    ios_channel_error_from_rejected(resp.code, resp.message)
-                }
-                other => IosChannelError::new("platform_error", other.to_string()),
-            }
-        })
+        if is_ios_main_thread() {
+            return Err(IosChannelError::new(
+                "main_thread_blocked",
+                "invoke_json must run off the iOS main thread (use spawn_blocking or invoke_json_async)",
+            ));
+        }
+        self.0
+            .run_mobile_plugin::<serde_json::Value>(command, payload.clone())
+            .map_err(map_tauri_invoke_error)
     }
 }

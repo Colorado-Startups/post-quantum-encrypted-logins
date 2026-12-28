@@ -307,6 +307,11 @@ fn ios_swift_plugin_package_and_symbols_match_contract() {
     assert!(models_swift.contains("clientDataJSON"));
     assert!(models_swift.contains("attestationObject"));
     assert!(models_swift.contains("authenticatorData"));
+    assert!(models_swift.contains("isValidRpId"));
+    assert!(models_swift.contains("allowedUserVerificationValues"));
+    assert!(models_swift.contains("supportsPlatformRegistrationAlgorithms"));
+    assert!(plugin_swift.contains("supportsPlatformRegistrationAlgorithms"));
+    assert!(plugin_swift.contains("excludeCredentials requires iOS 17.4+ or macOS 14.4+"));
     assert!(!plugin_swift.contains("compactMap { descriptor in"));
 }
 

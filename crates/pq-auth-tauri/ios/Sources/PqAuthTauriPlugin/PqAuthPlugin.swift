@@ -118,6 +118,13 @@ final class PqAuthPlugin: Plugin {
       invoke.reject("Invalid passkey registration options", code: "invalid_options")
       return
     }
+    guard PasskeyValidation.supportsPlatformRegistrationAlgorithms(args.pubKeyCredParams) else {
+      invoke.reject(
+        "Apple platform passkeys do not support any requested COSE algorithm",
+        code: "not_supported"
+      )
+      return
+    }
 
     DispatchQueue.main.async { [weak self] in
       guard let self = self else {
@@ -147,6 +154,12 @@ final class PqAuthPlugin: Plugin {
             ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: idData)
           }
         }
+      } else if !validated.excludedCredentialIds.isEmpty {
+        invoke.reject(
+          "excludeCredentials requires iOS 17.4+ or macOS 14.4+",
+          code: "not_supported"
+        )
+        return
       }
 
       let controller = ASAuthorizationController(authorizationRequests: [request])
@@ -257,42 +270,44 @@ extension PqAuthPlugin: ASAuthorizationControllerDelegate {
     controller: ASAuthorizationController,
     didCompleteWithAuthorization authorization: ASAuthorization
   ) {
-    guard let pending = clearPendingAuthorization() else {
-      return
-    }
-    switch pending {
-    case .registration(let invoke):
-      guard let credential = authorization.credential
-              as? ASAuthorizationPlatformPublicKeyCredentialRegistration,
-            let rawAttestationObject = credential.rawAttestationObject
-      else {
-        invoke.reject("Missing platform passkey registration attestation", code: "invalid_response")
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let pending = self.clearPendingAuthorization() else {
         return
       }
-      let id = credential.credentialID.base64UrlEncodedString()
-      let payload = RegistrationResponsePayloadDto(
-        clientDataJSON: credential.rawClientDataJSON.base64UrlEncodedString(),
-        attestationObject: rawAttestationObject.base64UrlEncodedString(),
-        transports: ["internal"]
-      )
-      invoke.resolve(RegistrationResponseDto(id: id, rawId: id, type: "public-key", response: payload))
+      switch pending {
+      case .registration(let invoke):
+        guard let credential = authorization.credential
+                as? ASAuthorizationPlatformPublicKeyCredentialRegistration,
+              let rawAttestationObject = credential.rawAttestationObject
+        else {
+          invoke.reject("Missing platform passkey registration attestation", code: "invalid_response")
+          return
+        }
+        let id = credential.credentialID.base64UrlEncodedString()
+        let payload = RegistrationResponsePayloadDto(
+          clientDataJSON: credential.rawClientDataJSON.base64UrlEncodedString(),
+          attestationObject: rawAttestationObject.base64UrlEncodedString(),
+          transports: ["internal"]
+        )
+        invoke.resolve(RegistrationResponseDto(id: id, rawId: id, type: "public-key", response: payload))
 
-    case .assertion(let invoke):
-      guard let credential = authorization.credential
-              as? ASAuthorizationPlatformPublicKeyCredentialAssertion
-      else {
-        invoke.reject("Missing platform passkey assertion", code: "invalid_response")
-        return
+      case .assertion(let invoke):
+        guard let credential = authorization.credential
+                as? ASAuthorizationPlatformPublicKeyCredentialAssertion
+        else {
+          invoke.reject("Missing platform passkey assertion", code: "invalid_response")
+          return
+        }
+        let id = credential.credentialID.base64UrlEncodedString()
+        let userHandle = credential.userID.isEmpty ? nil : credential.userID.base64UrlEncodedString()
+        let payload = AuthenticationResponsePayloadDto(
+          clientDataJSON: credential.rawClientDataJSON.base64UrlEncodedString(),
+          authenticatorData: credential.rawAuthenticatorData.base64UrlEncodedString(),
+          signature: credential.signature.base64UrlEncodedString(),
+          userHandle: userHandle
+        )
+        invoke.resolve(AuthenticationResponseDto(id: id, rawId: id, type: "public-key", response: payload))
       }
-      let id = credential.credentialID.base64UrlEncodedString()
-      let userHandle = credential.userID.isEmpty ? nil : credential.userID.base64UrlEncodedString()
-      let payload = AuthenticationResponsePayloadDto(
-        clientDataJSON: credential.rawClientDataJSON.base64UrlEncodedString(),
-        authenticatorData: credential.rawAuthenticatorData.base64UrlEncodedString(),
-        signature: credential.signature.base64UrlEncodedString(),
-        userHandle: userHandle
-      )
-      invoke.resolve(AuthenticationResponseDto(id: id, rawId: id, type: "public-key", response: payload))
     }
   }
 
@@ -300,33 +315,35 @@ extension PqAuthPlugin: ASAuthorizationControllerDelegate {
     controller: ASAuthorizationController,
     didCompleteWithError error: Error
   ) {
-    guard let pending = clearPendingAuthorization() else {
-      return
-    }
-    let invoke: Invoke
-    switch pending {
-    case .registration(let inv), .assertion(let inv):
-      invoke = inv
-    }
-
-    if let authError = error as? ASAuthorizationError {
-      switch authError.code {
-      case .canceled:
-        invoke.reject("Passkey ceremony cancelled by user", code: "user_cancelled")
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let pending = self.clearPendingAuthorization() else {
         return
-      case .matchedExcludedCredential:
-        invoke.reject("Passkey credential already registered", code: "duplicate_credential")
-        return
-      case .notHandled, .unknown:
-        // Note: Apple also reports .notHandled/.unknown when the `webcredentials:`
-        // associated-domains entitlement is missing or unverified for the RP ID.
-        invoke.reject("No matching passkey credential found", code: "no_matching_credential")
-        return
-      default:
-        break
       }
+      let invoke: Invoke
+      switch pending {
+      case .registration(let inv), .assertion(let inv):
+        invoke = inv
+      }
+
+      if let authError = error as? ASAuthorizationError {
+        switch authError.code {
+        case .canceled:
+          invoke.reject("Passkey ceremony cancelled by user", code: "user_cancelled")
+          return
+        case .matchedExcludedCredential:
+          invoke.reject("Passkey credential already registered", code: "duplicate_credential")
+          return
+        case .notHandled, .unknown:
+          // Note: Apple also reports .notHandled/.unknown when the `webcredentials:`
+          // associated-domains entitlement is missing or unverified for the RP ID.
+          invoke.reject("No matching passkey credential found", code: "no_matching_credential")
+          return
+        default:
+          break
+        }
+      }
+      invoke.reject("Platform passkey ceremony failed", code: "platform_error")
     }
-    invoke.reject("Platform passkey ceremony failed", code: "platform_error")
   }
 }
 

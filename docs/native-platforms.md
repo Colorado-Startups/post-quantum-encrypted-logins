@@ -87,6 +87,14 @@ Serve `https://auth.example.org/.well-known/apple-app-site-association` with `Co
 
 `ASWebAuthenticationSession.Callback.https(host:path:)` requires iOS 17.4+ or macOS 14.4+. On older OS versions, configure a reverse-DNS RFC 8252 private-use scheme (for example `org.example.app`) in `Info.plist`:
 
+> **Bundled federation note:** `packages/federation/` accepts HTTPS Universal Links and loopback HTTP redirects only. On iOS, using bundled federation requires iOS 17.4+ with Universal Links; `IosSystemBrowserAuth::with_custom_scheme` is strictly for external OAuth/OIDC authorization servers configured for private-use scheme redirects.
+
+### iOS Threading & Passkey Constraints
+
+- **Off-main-thread requirement:** Call synchronous `TauriIosMobileChannel::invoke_json` from a worker thread (such as `tauri::async_runtime::spawn_blocking`, matching `plugin.rs`), or call `TauriIosMobileChannel::invoke_json_async` from async code. Calling `invoke_json` on the iOS main thread returns `main_thread_blocked` immediately instead of deadlocking `DispatchQueue.main.async`.
+- **`excludeCredentials` on iOS < 17.4:** Apple only supports `excludedCredentials` on iOS 17.4+ / macOS 14.4+. The Swift plugin rejects non-empty `excludeCredentials` with `not_supported` on older OS versions so existing passkeys are never silently overwritten (first-time enrollment with empty `excludeCredentials` remains available).
+- **Platform algorithm support:** Apple's `ASAuthorizationPlatformPublicKeyCredentialProvider` currently creates ES256 (`-7`) platform passkeys. When `pubKeyCredParams` omits `-7` (such as PQ-only `[-49, -48, -50]`), `registerPasskey` rejects with `not_supported` before presenting Face ID.
+
 ```xml
 <key>CFBundleURLTypes</key>
 <array>
@@ -113,6 +121,7 @@ Set `prefers_ephemeral_session: true` on `SystemBrowserAuthOptions` when you wan
 | Origin binding | `WindowsHelloConfig::new("https://auth.example.org")` rejects non-HTTPS origins, paths, queries, fragments, and credentials |
 | Owner window (`HWND`) | Pass the Tauri WebView window `HWND` via `with_window_handle(hwnd)` so Windows Hello focuses cleanly above your app (defaults to `GetForegroundWindow()`) |
 | COSE ordering | `map_cose_params` preserves exact `[-49, -48, -50, -8, -7]` ordering; Windows Hello selects the strongest algorithm the TPM/platform authenticator supports |
+| API `< 3` & transports | On WebAuthn API versions `< 3`, `MakeCredentialOptions` falls back to V3 (where `bPreferResidentKey` is ignored on roaming keys). Optional descriptor `transports` are not forwarded because `pExcludeCredentialList`/`pAllowCredentialList` are `NULL` |
 
 ## Linux Prerequisites
 

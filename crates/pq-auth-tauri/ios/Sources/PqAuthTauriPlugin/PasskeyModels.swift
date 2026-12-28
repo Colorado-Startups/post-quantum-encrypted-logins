@@ -275,10 +275,42 @@ public enum PasskeyValidation {
     }
   }
 
+  public static let supportedApplePlatformCoseAlgs: Set<Int32> = [-7]
+  private static let allowedUserVerificationValues: Set<String> = [
+    "required", "preferred", "discouraged",
+  ]
+
+  public static func supportsPlatformRegistrationAlgorithms(_ params: [PubKeyCredParamDto]) -> Bool {
+    params.contains { param in
+      param.type == "public-key" && supportedApplePlatformCoseAlgs.contains(param.alg)
+    }
+  }
+
+  public static func isValidRpId(_ rpId: String) -> Bool {
+    guard !rpId.isEmpty, rpId.count <= 253 else {
+      return false
+    }
+    guard !rpId.hasPrefix("."), !rpId.hasSuffix(".") else {
+      return false
+    }
+    let allowedChars = CharacterSet(
+      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
+    )
+    guard rpId.unicodeScalars.allSatisfy({ allowedChars.contains($0) }) else {
+      return false
+    }
+    for label in rpId.split(separator: ".", omittingEmptySubsequences: false) {
+      guard !label.isEmpty, label.count <= 63, !label.hasPrefix("-"), !label.hasSuffix("-") else {
+        return false
+      }
+    }
+    return true
+  }
+
   public static func validateCreationOptions(
     _ options: PublicKeyCredentialCreationOptionsDto
   ) throws -> (challenge: Data, userId: Data, excludedCredentialIds: [Data]) {
-    guard !options.rp.id.isEmpty, !options.rp.id.contains("/"), !options.rp.id.contains(":") else {
+    guard isValidRpId(options.rp.id) else {
       throw PasskeyModelError.invalidOptions("invalid_rp_id")
     }
     guard options.timeout > 0 && options.timeout <= 600_000 else {
@@ -286,6 +318,9 @@ public enum PasskeyValidation {
     }
     guard options.attestation == "none" else {
       throw PasskeyModelError.invalidOptions("invalid_attestation")
+    }
+    guard allowedUserVerificationValues.contains(options.authenticatorSelection.userVerification) else {
+      throw PasskeyModelError.invalidOptions("invalid_user_verification")
     }
     guard !options.pubKeyCredParams.isEmpty else {
       throw PasskeyModelError.invalidOptions("empty_pub_key_cred_params")
@@ -298,8 +333,8 @@ public enum PasskeyValidation {
     guard let challenge = Data(base64UrlEncoded: options.challenge) else {
       throw PasskeyModelError.invalidBase64Url("invalid_challenge")
     }
-    guard let userId = Data(base64UrlEncoded: options.user.id) else {
-      throw PasskeyModelError.invalidBase64Url("invalid_user_id")
+    guard let userId = Data(base64UrlEncoded: options.user.id), userId.count <= 64 else {
+      throw PasskeyModelError.invalidOptions("invalid_user_id")
     }
     var excludedIds: [Data] = []
     if let excluded = options.excludeCredentials {
@@ -321,11 +356,14 @@ public enum PasskeyValidation {
   public static func validateRequestOptions(
     _ options: PublicKeyCredentialRequestOptionsDto
   ) throws -> (challenge: Data, allowedCredentialIds: [Data]) {
-    guard !options.rpId.isEmpty, !options.rpId.contains("/"), !options.rpId.contains(":") else {
+    guard isValidRpId(options.rpId) else {
       throw PasskeyModelError.invalidOptions("invalid_rp_id")
     }
     guard options.timeout > 0 && options.timeout <= 600_000 else {
       throw PasskeyModelError.invalidOptions("invalid_timeout")
+    }
+    guard allowedUserVerificationValues.contains(options.userVerification) else {
+      throw PasskeyModelError.invalidOptions("invalid_user_verification")
     }
     guard let challenge = Data(base64UrlEncoded: options.challenge) else {
       throw PasskeyModelError.invalidBase64Url("invalid_challenge")

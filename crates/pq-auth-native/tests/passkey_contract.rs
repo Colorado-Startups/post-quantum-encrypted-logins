@@ -139,6 +139,10 @@ fn mock_passkey_provider_records_options_and_rejects_malformed_inputs() {
         Some(vec![PublicKeyCredentialDescriptor::public_key("not+valid/b64==")]);
     assert!(matches!(mock.register_passkey(&bad_creation), Err(PasskeyError::InvalidOptions(_))));
 
+    bad_creation = creation.clone();
+    bad_creation.user.id = URL_SAFE_NO_PAD.encode([0x42u8; 65]);
+    assert!(matches!(mock.register_passkey(&bad_creation), Err(PasskeyError::InvalidOptions(_))));
+
     // Malformed response rejected by provider validation.
     let mut bad_resp = reg_resp.clone();
     bad_resp.raw_id = Some("different".to_owned());

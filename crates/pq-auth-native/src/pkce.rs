@@ -328,6 +328,13 @@ pub fn is_valid_redirect_uri(raw: &str) -> bool {
 
 /// Builds a validated OAuth 2.0 / OIDC PKCE `S256` authorization URL.
 pub fn build_authorize_url(params: &AuthorizeUrlParams<'_>) -> Result<String, PkceError> {
+    build_authorize_url_inner(params, true)
+}
+
+pub(crate) fn build_authorize_url_inner(
+    params: &AuthorizeUrlParams<'_>,
+    validate_redirect_uri: bool,
+) -> Result<String, PkceError> {
     if params.authorization_endpoint.is_empty()
         || has_ws_or_control(params.authorization_endpoint)
         || params.authorization_endpoint.contains('#')
@@ -357,7 +364,7 @@ pub fn build_authorize_url(params: &AuthorizeUrlParams<'_>) -> Result<String, Pk
     {
         return Err(PkceError::InvalidClientId);
     }
-    if !is_valid_redirect_uri(params.redirect_uri) {
+    if validate_redirect_uri && !is_valid_redirect_uri(params.redirect_uri) {
         return Err(PkceError::InvalidRedirectUri);
     }
     if params.scopes.is_empty()
