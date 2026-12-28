@@ -491,6 +491,18 @@ describe("PQ-4 encrypted TOTP & recovery codes D1 store (workerd)", () => {
     expect(await okDisable.json()).toEqual({ ok: true, disabled: true });
     expect(await countRemainingRecoveryCodes(env.DB, memberAId)).toBe(0);
 
+    // Rotating recovery codes after TOTP disable must return 404 and leave zero orphan codes
+    const postDisableRotate = await totpHandlers.handleRotateRecoveryCodes(
+      req("POST", "/api/auth/totp/recovery-codes/rotate", {
+        cookie: sessionA,
+        headers: { [STEP_UP_HEADER]: verifyTotpBody.step_up_token },
+      }),
+      authEnv,
+    );
+    expect(postDisableRotate.status).toBe(404);
+    expect(await postDisableRotate.json()).toEqual({ error: "totp_not_enabled" });
+    expect(await countRemainingRecoveryCodes(env.DB, memberAId)).toBe(0);
+
     // 7. Expired step-up token rejected
     nowSec += 400;
     const expiredDisable = await totpHandlers.handleDisable(

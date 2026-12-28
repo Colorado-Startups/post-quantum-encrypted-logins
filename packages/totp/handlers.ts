@@ -35,7 +35,7 @@ import {
   disableMemberTotpWithLockoutGuard,
   enrollMemberTotp,
   redeemMemberRecoveryCode,
-  replaceMemberRecoveryCodes,
+  replaceVerifiedMemberRecoveryCodes,
   verifyMemberTotp,
 } from "./store.js";
 import type { TotpAlgorithm } from "./totp.js";
@@ -151,8 +151,11 @@ export function createTotpHandlers(options: TotpHandlerOptions) {
         },
         201,
       );
-    } catch {
-      return jsonResponse({ error: "already_enrolled" }, 409);
+    } catch (err) {
+      if (err instanceof Error && /already exists/i.test(err.message)) {
+        return jsonResponse({ error: "already_enrolled" }, 409);
+      }
+      throw err;
     }
   }
 
@@ -312,21 +315,15 @@ export function createTotpHandlers(options: TotpHandlerOptions) {
     if (!stepUp.ok) return stepUp.response;
     if (!env.PASSWORD_PEPPER) return jsonResponse({ error: "unavailable" }, 503);
 
-    const active = await env.DB.prepare(
-      "SELECT verified_at FROM member_totp_factors WHERE member_id = ? AND verified_at IS NOT NULL",
-    )
-      .bind(stepUp.member.id)
-      .first<{ verified_at: string }>();
-    if (!active) {
-      return jsonResponse({ error: "totp_not_enabled" }, 404);
-    }
-
-    const recoveryCodes = await replaceMemberRecoveryCodes(
+    const recoveryCodes = await replaceVerifiedMemberRecoveryCodes(
       env.DB,
       stepUp.member.id,
       env.PASSWORD_PEPPER,
       { count: recoveryCodeCount, now },
     );
+    if (!recoveryCodes) {
+      return jsonResponse({ error: "totp_not_enabled" }, 404);
+    }
     return jsonResponse(
       {
         ok: true,

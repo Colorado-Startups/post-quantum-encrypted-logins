@@ -258,31 +258,57 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
   );
   const nowIso = (input.now ?? new Date()).toISOString();
 
-  const res = await db
-    .prepare(
-      `UPDATE member_totp_factors
-       SET verified_at = ?,
-           last_used_step = ?,
-           updated_at = ?
-       WHERE member_id = ? AND verified_at IS NULL AND (last_used_step IS NULL OR last_used_step < ?)`,
-    )
-    .bind(nowIso, checked.matchedStep, nowIso, input.memberId, checked.matchedStep)
-    .run();
-  if ((res.meta.changes ?? 0) === 0) {
-    return { confirmed: false, code: "invalid_code" };
-  }
-
-  await db.batch([
-    db.prepare("DELETE FROM member_recovery_codes WHERE member_id = ?").bind(input.memberId),
+  // Single atomic batch: gate recovery-code replacement on the unverified factor
+  // and unused step, and update the factor last so failures never leave TOTP
+  // verified without recovery codes.
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_recovery_codes
+         WHERE member_id = ?
+           AND EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ?
+               AND verified_at IS NULL
+               AND (last_used_step IS NULL OR last_used_step < ?)
+           )`,
+      )
+      .bind(input.memberId, input.memberId, checked.matchedStep),
     ...hashes.map((hash) =>
       db
         .prepare(
           `INSERT INTO member_recovery_codes (id, member_id, code_hash, created_at)
-           VALUES (?, ?, ?, ?)`,
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ?
+               AND verified_at IS NULL
+               AND (last_used_step IS NULL OR last_used_step < ?)
+           )`,
         )
-        .bind(crypto.randomUUID(), input.memberId, hash, nowIso),
+        .bind(
+          crypto.randomUUID(),
+          input.memberId,
+          hash,
+          nowIso,
+          input.memberId,
+          checked.matchedStep,
+        ),
     ),
+    db
+      .prepare(
+        `UPDATE member_totp_factors
+         SET verified_at = ?,
+             last_used_step = ?,
+             updated_at = ?
+         WHERE member_id = ? AND verified_at IS NULL AND (last_used_step IS NULL OR last_used_step < ?)`,
+      )
+      .bind(nowIso, checked.matchedStep, nowIso, input.memberId, checked.matchedStep),
   ]);
+
+  if ((results[results.length - 1]?.meta.changes ?? 0) === 0) {
+    return { confirmed: false, code: "invalid_code" };
+  }
 
   return { confirmed: true, matchedStep: checked.matchedStep, recoveryCodes };
 }
@@ -384,6 +410,52 @@ export async function replaceMemberRecoveryCodes(
         .bind(crypto.randomUUID(), memberId, hash, nowIso),
     ),
   ]);
+
+  return codes;
+}
+
+/**
+ * Atomically replaces recovery codes only while a verified TOTP factor exists,
+ * preventing races with `DELETE /` from leaving usable orphan recovery codes.
+ */
+export async function replaceVerifiedMemberRecoveryCodes(
+  db: D1LikeDatabase,
+  memberId: string,
+  pepper: string,
+  options?: { count?: number | undefined; now?: Date | undefined },
+): Promise<string[] | null> {
+  const codes = generateRecoveryCodes(options?.count ?? 10);
+  const nowIso = (options?.now ?? new Date()).toISOString();
+  const hashes = await Promise.all(codes.map((code) => hashRecoveryCode(memberId, code, pepper)));
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM member_recovery_codes
+         WHERE member_id = ?
+           AND EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ? AND verified_at IS NOT NULL
+           )`,
+      )
+      .bind(memberId, memberId),
+    ...hashes.map((hash) =>
+      db
+        .prepare(
+          `INSERT INTO member_recovery_codes (id, member_id, code_hash, created_at)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM member_totp_factors
+             WHERE member_id = ? AND verified_at IS NOT NULL
+           )`,
+        )
+        .bind(crypto.randomUUID(), memberId, hash, nowIso, memberId),
+    ),
+  ]);
+
+  if ((results[1]?.meta.changes ?? 0) === 0) {
+    return null;
+  }
 
   return codes;
 }

@@ -31,6 +31,7 @@ export {
   enrollMemberTotp,
   redeemMemberRecoveryCode,
   replaceMemberRecoveryCodes,
+  replaceVerifiedMemberRecoveryCodes,
   rotateMemberTotpEnvelope,
   verifyMemberTotp,
   type TotpFactorRow,
