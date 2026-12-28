@@ -34,7 +34,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 | PQ-13 | `packages/totp/rotation.ts`, `tools/`, `docs/key-rotation.md` | Done ([#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57)) | PQ key generation, batched D1 envelope rotation, edge diagnostics tooling, and key-rotation runbook (`#56`) |
 | PQ-14 | `examples/cloudflare-worker/`, `.github/workflows/`, `tools/check-pack.mjs` | Done ([#59](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/59)) | Runnable Cloudflare Worker example, `npm pack` subpath/TS smoke test, `CHANGELOG.md`, and trusted npm/`crates.io` release pipeline |
 | PQ-15 | `packages/ai-connectors/`, `packages/federation/` | Done ([#50](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/50)) | Browser-facing `GET /authorize`, interactive consent flow with RFC 8252 `302` callback redirects, SSRF-safe CIMD resolution, canonical resource URL normalization, and `refresh_scopes` preservation (`#19`, `#20`) |
-| PQ-16 | `packages/cloudflare-do/`, `test/worker/cpu-budget.worker.test.ts` | Done | `workerd` `10 ms` Free CPU budget benchmark (native PQ ops + auth routes) and zero-cron DO `alarm()` session/nonce sweep helper |
+| PQ-16 | `packages/cloudflare-do/`, `test/worker/cpu-budget.worker.test.ts` | Done ([#60](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/60)) | `workerd` `10 ms` Free CPU budget benchmark (native PQ ops + auth routes) and zero-cron DO `alarm()` session/nonce sweep helper |
 
 ## Install
 

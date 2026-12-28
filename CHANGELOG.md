@@ -31,7 +31,7 @@ Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published prior
 | `PQ-13` | [#57](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/57) | `tools/pq-keygen.mjs`, batched D1 envelope rotation, `tools/verify-edge-pq.mjs`, runbook (`#56`) |
 | `#49` | [#58](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/58) | Adopted published `@colorado-startups/ai-application-connectors@^0.1.0` (23 AI clients), removed `.npmrc` |
 | `PQ-14` | [#59](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/59) | Standalone `examples/cloudflare-worker/`, `npm run check:pack`, `release.yml`, `CHANGELOG.md`, install docs |
-| `PQ-16` | Unreleased | `workerd` `10 ms` Free CPU budget benchmark (`npm run bench:worker`), Free vs Paid docs, zero-cron DO `alarm()` sweep helper |
+| `PQ-16` | [#60](https://github.com/Colorado-Startups/post-quantum-encrypted-logins/pull/60) | `workerd` `10 ms` Free CPU budget benchmark (`npm run bench:worker`), Free vs Paid docs, zero-cron DO `alarm()` sweep helper |
 
 ### Added
 
