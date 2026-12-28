@@ -358,7 +358,14 @@ export async function verifyRegistrationResponse(input: {
   requireUserVerification?: boolean | undefined;
   requirePostQuantum?: boolean | undefined;
 }): Promise<VerifyRegistrationResult> {
-  if (input.response?.type !== "public-key" || !input.response.id) {
+  if (
+    input.response?.type !== "public-key" ||
+    !input.response.id ||
+    !input.response.response ||
+    typeof input.response.response !== "object" ||
+    typeof input.response.response.clientDataJSON !== "string" ||
+    typeof input.response.response.attestationObject !== "string"
+  ) {
     return { ok: false, code: "INVALID_RESPONSE", message: "Invalid registration response shape" };
   }
   if (input.response.rawId && input.response.rawId !== input.response.id) {
@@ -472,7 +479,15 @@ export async function verifyAuthenticationResponse(input: {
   storedSignCount: number;
   requireUserVerification?: boolean | undefined;
 }): Promise<VerifyAuthenticationResult> {
-  if (input.response?.type !== "public-key" || !input.response.id) {
+  if (
+    input.response?.type !== "public-key" ||
+    !input.response.id ||
+    !input.response.response ||
+    typeof input.response.response !== "object" ||
+    typeof input.response.response.clientDataJSON !== "string" ||
+    typeof input.response.response.authenticatorData !== "string" ||
+    typeof input.response.response.signature !== "string"
+  ) {
     return { ok: false, code: "INVALID_RESPONSE", message: "Invalid authentication response shape" };
   }
   if (input.response.rawId && input.response.rawId !== input.response.id) {
