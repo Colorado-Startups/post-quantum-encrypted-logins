@@ -38,6 +38,16 @@ export {
   type TotpLockoutFallbackOptions,
 } from "./store.js";
 
+export {
+  DEFAULT_TOTP_ROTATION_BATCH_SIZE,
+  MAX_TOTP_ROTATION_BATCH_SIZE,
+  rotateTotpEnvelopesBatch,
+  type RotateTotpEnvelopeFailure,
+  type RotateTotpEnvelopeFailureReason,
+  type RotateTotpEnvelopesBatchOptions,
+  type RotateTotpEnvelopesBatchResult,
+} from "./rotation.js";
+
 export { createTotpHandlers, type TotpHandlerOptions } from "./handlers.js";
 
 export {

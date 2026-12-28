@@ -108,6 +108,8 @@ export interface FederationIdpHandlerOptions {
   es256VerifyKeys?: readonly Es256VerifyKey[] | undefined;
   /** Optional custom authorization endpoint URL (defaults to `${endpointBase}${prefix}/authorize`). */
   authorizationEndpoint?: string | undefined;
+  /** Optional relative POST action override for the consent form. */
+  authorizeAction?: string | undefined;
   /** Relative login path for unauthenticated `GET /authorize` redirects. Defaults to `/login`. */
   loginPath?: string | undefined;
   /** Query parameter name carrying the sanitized return path on login redirects. Defaults to `next`. */
@@ -463,8 +465,26 @@ export function createFederationIdpHandlers(options: FederationIdpHandlerOptions
     clientMap.set(client.clientId, client);
   }
 
+  let issuerBasePath = "";
+  try {
+    const parsedIssuer = new URL(issuer);
+    const trimmedPath = trimTrailingSlashes(parsedIssuer.pathname);
+    if (trimmedPath.startsWith("//")) {
+      throw new Error("Federation issuer pathname must not start with //");
+    }
+    issuerBasePath = trimmedPath === "/" ? "" : trimmedPath;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("must not start with //")) {
+      throw err;
+    }
+    issuerBasePath = "";
+  }
   const prefix = trimTrailingSlashes(options.routePrefix ?? "/api/federation");
-  const authorizeAction = `${prefix}/authorize`;
+  const normalizedPrefix = prefix && !prefix.startsWith("/") ? `/${prefix}` : prefix;
+  const authorizeAction = validateRelativePath(
+    options.authorizeAction ?? `${issuerBasePath}${normalizedPrefix}/authorize`,
+    "authorizeAction",
+  );
   const loginPath = validateRelativePath(options.loginPath ?? "/login", "loginPath");
   const returnToParam = options.returnToParam ?? "next";
   if (!returnToParam || /[\s\u0000-\u001f\u007f=&?#]/.test(returnToParam)) {
