@@ -80,6 +80,7 @@ export async function createExampleRouter(
 
   const config: PqAuthRouterConfig = {
     tls: { mode: tlsMode },
+    allowFreshSessionForStepUp: true,
     coreAuth: {
       onSendAuthEmail: options?.onSendAuthEmail ?? defaultOnSendAuthEmail,
     },
@@ -97,21 +98,29 @@ export async function createExampleRouter(
     },
   };
 
-  if (env.PQ_SIGNING_SEED_V2 && env.PQ_SIGNING_SEED_V2.trim().length > 0) {
-    const active = await createMlDsa65KeyEntryFromSeed(signingKid, env.PQ_SIGNING_SEED_V2);
+  const hasSigningSeed = Boolean(env.PQ_SIGNING_SEED_V2 && env.PQ_SIGNING_SEED_V2.trim().length > 0);
+  const hasKemSeed = Boolean(
+    env.PQ_KEM_PRIVATE_SEED_V1 && env.PQ_KEM_PRIVATE_SEED_V1.trim().length > 0,
+  );
+
+  if (hasSigningSeed) {
+    const active = await createMlDsa65KeyEntryFromSeed(signingKid, env.PQ_SIGNING_SEED_V2!);
     const federationKeyring = createFederationSigningKeyring({ active });
-    const verifyKeyring = toDualVerifyKeyring(federationKeyring);
-    config.stepUpSigningKey = { kid: signingKid, privateKey: active.privateKey };
-    config.stepUpVerifyKeyring = verifyKeyring;
     config.federation = {
       issuer,
       allowedAudiences,
       keyring: federationKeyring,
     };
+    // Only require signed step-up proofs when a proof-issuing route (TOTP) is also mounted.
+    if (hasKemSeed) {
+      const verifyKeyring = toDualVerifyKeyring(federationKeyring);
+      config.stepUpSigningKey = { kid: signingKid, privateKey: active.privateKey };
+      config.stepUpVerifyKeyring = verifyKeyring;
+    }
   }
 
-  if (env.PQ_KEM_PRIVATE_SEED_V1 && env.PQ_KEM_PRIVATE_SEED_V1.trim().length > 0) {
-    const kemPrivateKey = await importMlKem768PrivateKey(env.PQ_KEM_PRIVATE_SEED_V1, {
+  if (hasKemSeed) {
+    const kemPrivateKey = await importMlKem768PrivateKey(env.PQ_KEM_PRIVATE_SEED_V1!, {
       format: "raw-seed",
       extractable: false,
     });

@@ -185,4 +185,94 @@ describe("examples/cloudflare-worker workerd boot test", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]?.email).toBe("adopter@example.org");
   });
+
+  it("allows fresh-session account deletion when only PQ_SIGNING_SEED_V2 is configured", async () => {
+    const dsa = await generateMlDsa65KeyPair(true);
+    const dsaSeed = await exportMlDsa65PrivateSeed(dsa.privateKey);
+
+    const workerEnv: ExampleWorkerEnv = {
+      DB: env.DB,
+      PASSWORD_PEPPER: TEST_PEPPER,
+      AUTH_ISSUER: ORIGIN,
+      AUTH_AUDIENCES: "https://app.example.org",
+      PQ_SIGNING_KID: "dsa-only-1",
+      PQ_SIGNING_SEED_V2: dsaSeed,
+    };
+    const { ctx, pending } = createCtx();
+    const sent: AuthEmailDispatch[] = [];
+    const router = await createExampleRouter(workerEnv, {
+      onSendAuthEmail: (dispatch) => {
+        sent.push(dispatch);
+      },
+    });
+
+    const joinRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/join`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          "CF-Connecting-IP": "203.0.113.11",
+        },
+        body: JSON.stringify({
+          email: "signing-only@example.org",
+          display_name: "Signing Only",
+          newsletter_opt_in: false,
+          consent_terms: true,
+          consent_privacy: true,
+          source_channel: "example_worker_test",
+        }),
+      }),
+      workerEnv,
+      ctx,
+    );
+    expect(joinRes.status).toBe(200);
+    await Promise.all(pending);
+    expect(sent).toHaveLength(1);
+
+    const verifyRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          "CF-Connecting-IP": "203.0.113.11",
+        },
+        body: JSON.stringify({
+          token: sent[0]!.token,
+          purpose: sent[0]!.purpose,
+        }),
+      }),
+      workerEnv,
+      ctx,
+    );
+    expect(verifyRes.status).toBe(200);
+    const sessionPair = verifyRes.headers
+      .getSetCookie()
+      .map((header) => header.split(";")[0] ?? "")
+      .find((pair) => pair.startsWith("cs_session="));
+    expect(sessionPair).toBeTruthy();
+
+    const delRes = await router.fetch(
+      new Request(`${ORIGIN}/api/auth/account`, {
+        method: "DELETE",
+        headers: {
+          Origin: ORIGIN,
+          "Sec-Fetch-Site": "same-origin",
+          "CF-Connecting-IP": "203.0.113.11",
+          Cookie: sessionPair!,
+        },
+      }),
+      workerEnv,
+      ctx,
+    );
+    expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toMatchObject({
+      ok: true,
+      deleted: true,
+      suppressed: true,
+    });
+  });
 });

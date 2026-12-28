@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published prior to `.github/workflows/release.yml`). Preparing the first npmjs.org and `crates.io` publish (which should bump `package.json` and `crates/pq-auth-native/Cargo.toml` to a new version such as `0.1.1` or `0.2.0` rather than moving `v0.1.0`) across the TypeScript Cloudflare Workers + D1 SDK, Durable Object SQLite adapter, Rust native auth core, Tauri 2 IPC bridge, standalone Worker example, and trusted publishing workflow.
+Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published prior to `.github/workflows/release.yml`). Preparing the first npmjs.org and `crates.io` publish (requires a one-time authenticated npm bootstrap publish such as `0.0.0-stage` to configure OIDC Trusted Publishing for `Colorado-Startups/post-quantum-encrypted-logins` `release.yml`, then bumping `package.json`, `examples/cloudflare-worker/package.json`, and `crates/pq-auth-native/Cargo.toml` to a new version such as `0.1.1` or `0.2.0` rather than moving `v0.1.0`) across the TypeScript Cloudflare Workers + D1 SDK, Durable Object SQLite adapter, Rust native auth core, Tauri 2 IPC bridge, standalone Worker example, and trusted publishing workflow.
 
 | Milestone | PRs | Summary |
 | --- | --- | --- |

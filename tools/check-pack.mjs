@@ -21,7 +21,22 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const NPM_CMD = process.platform === "win32" ? "npm.cmd" : "npm";
-const TSC_BIN = join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+const TSC_JS = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+
+function runNpm(args, options) {
+  const npmExecPath = process.env.npm_execpath;
+  if (npmExecPath && existsSync(npmExecPath)) {
+    return execFileSync(process.execPath, [npmExecPath, ...args], options);
+  }
+  return execFileSync(NPM_CMD, args, {
+    ...options,
+    shell: process.platform === "win32",
+  });
+}
+
+function runTsc(args, options) {
+  return execFileSync(process.execPath, [TSC_JS, ...args], options);
+}
 
 const EXPECTED_EXPORTS = [
   ".",
@@ -102,9 +117,18 @@ function normalizeRelative(p) {
 }
 
 function main() {
-  assert.ok(existsSync(TSC_BIN), `Missing local TypeScript compiler at ${TSC_BIN}. Run npm ci.`);
+  assert.ok(existsSync(TSC_JS), `Missing local TypeScript compiler at ${TSC_JS}. Run npm ci.`);
 
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  const examplePkg = JSON.parse(
+    readFileSync(join(ROOT, "examples", "cloudflare-worker", "package.json"), "utf8"),
+  );
+  const expectedExampleRange = `^${pkg.version}`;
+  assert.equal(
+    examplePkg.dependencies?.[pkg.name],
+    expectedExampleRange,
+    `examples/cloudflare-worker/package.json must depend on ${pkg.name}@${expectedExampleRange}`,
+  );
   const exportKeys = Object.keys(pkg.exports ?? {}).sort();
   assert.deepEqual(
     exportKeys,
@@ -114,11 +138,11 @@ function main() {
 
   // Ensure built output exists before packing (npm pack also triggers prepare).
   if (!existsSync(join(ROOT, "dist", "packages", "core", "index.js"))) {
-    execFileSync(NPM_CMD, ["run", "build"], { cwd: ROOT, stdio: "inherit" });
+    runNpm(["run", "build"], { cwd: ROOT, stdio: "inherit" });
   }
 
   // Validate npm pack --dry-run --json output first.
-  const dryRunJson = execFileSync(NPM_CMD, ["pack", "--dry-run", "--json"], {
+  const dryRunJson = runNpm(["pack", "--dry-run", "--json"], {
     cwd: ROOT,
     encoding: "utf8",
   });
@@ -135,7 +159,7 @@ function main() {
     mkdirSync(consumerDir, { recursive: true });
     mkdirSync(exampleCopyDir, { recursive: true });
 
-    const packJson = execFileSync(NPM_CMD, ["pack", "--json", "--pack-destination", packDir], {
+    const packJson = runNpm(["pack", "--json", "--pack-destination", packDir], {
       cwd: ROOT,
       encoding: "utf8",
     });
@@ -173,8 +197,7 @@ function main() {
       "utf8",
     );
 
-    execFileSync(
-      NPM_CMD,
+    runNpm(
       ["install", "--prefer-offline", "--no-audit", "--no-fund", "--ignore-scripts", tarballPath],
       { cwd: consumerDir, encoding: "utf8" },
     );
@@ -367,11 +390,11 @@ export type CheckTypes = {
       "utf8",
     );
 
-    execFileSync(TSC_BIN, ["--noEmit", "-p", nodeNextConfigPath], {
+    runTsc(["--noEmit", "-p", nodeNextConfigPath], {
       cwd: consumerDir,
       stdio: "inherit",
     });
-    execFileSync(TSC_BIN, ["--noEmit", "-p", bundlerConfigPath], {
+    runTsc(["--noEmit", "-p", bundlerConfigPath], {
       cwd: consumerDir,
       stdio: "inherit",
     });
@@ -384,7 +407,7 @@ export type CheckTypes = {
       join(ROOT, "examples", "cloudflare-worker", "tsconfig.json"),
       join(exampleCopyDir, "tsconfig.json"),
     );
-    execFileSync(TSC_BIN, ["--noEmit", "-p", join(exampleCopyDir, "tsconfig.json")], {
+    runTsc(["--noEmit", "-p", join(exampleCopyDir, "tsconfig.json")], {
       cwd: exampleCopyDir,
       stdio: "inherit",
     });

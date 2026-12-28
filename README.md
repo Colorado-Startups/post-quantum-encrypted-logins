@@ -38,7 +38,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 
 ## Install
 
-> Note: Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published before `.github/workflows/release.yml`), while npmjs.org and `crates.io` do not have a published package yet. The first npm/`crates.io` publish should bump the version (for example `0.1.1` or `0.2.0`) and cut a new matching tag rather than moving `v0.1.0`. Once published via `.github/workflows/release.yml`, install with the snippets below.
+> Note: Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published before `.github/workflows/release.yml`), while npmjs.org and `crates.io` do not have a published package yet. npmjs.org requires a one-time authenticated bootstrap publish (for example `0.0.0-stage`) to create the package page and configure Trusted Publishing (`Colorado-Startups` / `post-quantum-encrypted-logins` / `release.yml`), after which the first automated npm/`crates.io` publish should bump the version (for example `0.1.1` or `0.2.0`, updating `examples/cloudflare-worker/package.json` to match) and cut a new matching tag rather than moving `v0.1.0`. Once published via `.github/workflows/release.yml`, install with the snippets below.
 
 ### TypeScript / Cloudflare Workers (npm)
 

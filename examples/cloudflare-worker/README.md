@@ -74,5 +74,6 @@ curl -s http://127.0.0.1:8787/.well-known/jwks.json | jq .
 
 - All cookies are host-only (`HttpOnly; Secure; SameSite=Lax; Path=/`, no `Domain=` attribute).
 - Replace `defaultOnSendAuthEmail` in `src/index.ts` with your transactional email provider; never log raw emails, tokens, or invite URLs.
+- For browser-facing `GET /authorize` flows (AI connectors or OIDC federation), pass `loginPath` or mount a same-origin `/login` page that calls `POST /api/auth/login` and resumes only a validated local return path.
 - Core auth migrations never touch tenant-isolated tables such as `founders_waitlist`.
 - For key rotation, rollback, and live edge diagnostics, see [`../../docs/key-rotation.md`](../../docs/key-rotation.md).
