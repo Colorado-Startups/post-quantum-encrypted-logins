@@ -72,7 +72,7 @@ export async function createExampleRouter(
   env: ExampleWorkerEnv,
   options?: CreateExampleRouterOptions,
 ): Promise<PqAuthRouter> {
-  const issuer = env.AUTH_ISSUER?.trim() || "https://auth.example.org";
+  const issuer = (env.AUTH_ISSUER?.trim() || "https://auth.example.org").replace(/\/+$/, "");
   const allowedAudiences = parseAudiences(env.AUTH_AUDIENCES);
   const signingKid = env.PQ_SIGNING_KID?.trim() || "dsa-v2-primary";
   const kemKid = env.PQ_KEM_KID?.trim() || "kem-v1-primary";

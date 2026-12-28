@@ -38,7 +38,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 
 ## Install
 
-> Note: Public `v0.1.0` tags on npmjs.org and `crates.io` have not been cut yet. Once `v0.1.0` is published via `.github/workflows/release.yml`, install with the snippets below.
+> Note: Git tag and GitHub Release `v0.1.0` already exist on `d814e098` (published before `.github/workflows/release.yml`), while npmjs.org and `crates.io` do not have a published package yet. The first npm/`crates.io` publish should bump the version (for example `0.1.1` or `0.2.0`) and cut a new matching tag rather than moving `v0.1.0`. Once published via `.github/workflows/release.yml`, install with the snippets below.
 
 ### TypeScript / Cloudflare Workers (npm)
 
