@@ -24,6 +24,7 @@ jobs:
         npm audit --omit=dev --audit-level=high
       standard-paths: |
         packages/**
+        migrations/**
         test/**
         crates/**
         package.json
