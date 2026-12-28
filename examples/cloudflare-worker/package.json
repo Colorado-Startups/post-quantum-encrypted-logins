@@ -9,7 +9,7 @@
     "db:migrate:local": "wrangler d1 migrations apply DB --local"
   },
   "dependencies": {
-    "@colorado-startups/post-quantum-encrypted-logins": "^0.1.0"
+    "@colorado-startups/post-quantum-encrypted-logins": "^0.1.1"
   },
   "devDependencies": {
     "typescript": "6.0.3",
