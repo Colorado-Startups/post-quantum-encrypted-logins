@@ -4,7 +4,12 @@
  */
 
 import { sha256Hex, type D1LikeDatabase } from "../cloudflare-d1/index.js";
-import { isPostQuantumCoseAlg } from "./cose.js";
+import {
+  COSE_ALG_ML_DSA_44,
+  COSE_ALG_ML_DSA_65,
+  COSE_ALG_ML_DSA_87,
+  isPostQuantumCoseAlg,
+} from "./cose.js";
 
 export const MFA_D1_TABLES = [
   "member_passkeys",
@@ -292,6 +297,7 @@ export interface DeletePasskeyLockoutOptions {
   allowEmailMagicLinkFallback?: boolean | undefined;
   allowOAuthAsFallback?: boolean | undefined;
   allowTotpAsFallback?: boolean | undefined;
+  requirePostQuantum?: boolean | undefined;
 }
 
 /**
@@ -359,14 +365,28 @@ export async function deletePasskeyWithLockoutGuard(
   const allowEmailMagicLinkFallback = opts?.allowEmailMagicLinkFallback ?? true;
   const allowOAuthAsFallback = opts?.allowOAuthAsFallback ?? true;
   const allowTotpAsFallback = opts?.allowTotpAsFallback ?? false;
+  const requirePostQuantum = opts?.requirePostQuantum ?? false;
 
   const fallbackClauses: string[] = [
     allowEmailMagicLinkFallback
       ? `EXISTS (SELECT 1 FROM community_members WHERE id = ? AND (password_hash IS NOT NULL OR email_verified_at IS NOT NULL))`
       : `EXISTS (SELECT 1 FROM community_members WHERE id = ? AND password_hash IS NOT NULL)`,
-    `(SELECT COUNT(*) FROM member_passkeys WHERE member_id = ? AND credential_id != ?) > 0`,
+    requirePostQuantum
+      ? `(SELECT COUNT(*) FROM member_passkeys WHERE member_id = ? AND credential_id != ? AND cose_alg IN (?, ?, ?)) > 0`
+      : `(SELECT COUNT(*) FROM member_passkeys WHERE member_id = ? AND credential_id != ?) > 0`,
   ];
-  const bindings: unknown[] = [target.credential_id, memberId, memberId, memberId, target.credential_id];
+  const bindings: unknown[] = requirePostQuantum
+    ? [
+        target.credential_id,
+        memberId,
+        memberId,
+        memberId,
+        target.credential_id,
+        COSE_ALG_ML_DSA_44,
+        COSE_ALG_ML_DSA_65,
+        COSE_ALG_ML_DSA_87,
+      ]
+    : [target.credential_id, memberId, memberId, memberId, target.credential_id];
 
   if (allowOAuthAsFallback) {
     fallbackClauses.push(

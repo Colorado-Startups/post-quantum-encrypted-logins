@@ -312,11 +312,12 @@ describe("PQ-4 encrypted TOTP & recovery codes D1 store (workerd)", () => {
       verified: boolean;
       recovery_codes: string[];
       remaining_recovery_codes: number;
-      step_up_token: string;
+      step_up_token?: string;
     };
     expect(confirmed.recovery_codes).toHaveLength(10);
     expect(confirmed.remaining_recovery_codes).toBe(10);
-    expect(confirmed.step_up_token.startsWith("v2.su-v2.")).toBe(true);
+    // Enrollment confirmation MUST NOT mint a step-up proof.
+    expect(confirmed.step_up_token).toBeUndefined();
 
     // Re-enroll and repeat confirm rejected with 409
     expect(

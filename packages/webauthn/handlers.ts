@@ -390,6 +390,7 @@ export function createWebAuthnHandlers(options: WebAuthnHandlerOptions) {
       allowEmailMagicLinkFallback: options.allowEmailMagicLinkFallback,
       allowOAuthAsFallback: options.allowOAuthAsFallback,
       allowTotpAsFallback: options.allowTotpAsFallback,
+      requirePostQuantum: options.requirePostQuantum,
     });
     if (!deleted.ok) {
       return jsonResponse(

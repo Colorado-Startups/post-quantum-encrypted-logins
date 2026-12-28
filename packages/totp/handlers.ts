@@ -57,7 +57,7 @@ export interface TotpHandlerOptions {
   maxJsonBytes?: number | undefined;
   rateLimitFailClosed?: boolean | undefined;
   sessionCookieName?: string | undefined;
-  /** Optional ML-DSA-65 signing key to mint `step_up_token` on confirm/verify. */
+  /** Optional ML-DSA-65 signing key to mint `step_up_token` on `POST /verify`. */
   stepUpSigningKey?: MlDsa65SigningKey | undefined;
   /** Optional verification keyring passed to `requireStepUp`. */
   stepUpVerifyKeyring?: DualVerifyKeyring | undefined;
@@ -198,14 +198,14 @@ export function createTotpHandlers(options: TotpHandlerOptions) {
       return jsonResponse({ error: result.code }, status);
     }
 
-    const stepUp = await maybeIssueStepUp(member.id, member.token_hash, "totp", now);
+    // Do NOT mint a step_up_token on enrollment confirmation: a hijacked stale
+    // session must not bypass step-up by enrolling and confirming a new factor.
     return jsonResponse(
       {
         ok: true,
         verified: true,
         recovery_codes: result.recoveryCodes,
         remaining_recovery_codes: result.recoveryCodes.length,
-        ...(stepUp ?? {}),
       },
       200,
     );

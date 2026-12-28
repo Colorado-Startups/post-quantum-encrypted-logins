@@ -258,9 +258,10 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
   );
   const nowIso = (input.now ?? new Date()).toISOString();
 
-  // Single atomic batch: gate recovery-code replacement on the unverified factor
-  // and unused step, and update the factor last so failures never leave TOTP
-  // verified without recovery codes.
+  // Single atomic batch: gate recovery-code replacement on the exact pending
+  // encrypted_secret, unverified state, and unused step, and update the factor
+  // last so concurrent re-enrollments or failures never activate an unchecked
+  // factor or leave TOTP verified without recovery codes.
   const results = await db.batch([
     db
       .prepare(
@@ -269,11 +270,12 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
            AND EXISTS (
              SELECT 1 FROM member_totp_factors
              WHERE member_id = ?
+               AND encrypted_secret = ?
                AND verified_at IS NULL
                AND (last_used_step IS NULL OR last_used_step < ?)
            )`,
       )
-      .bind(input.memberId, input.memberId, checked.matchedStep),
+      .bind(input.memberId, input.memberId, row.encrypted_secret, checked.matchedStep),
     ...hashes.map((hash) =>
       db
         .prepare(
@@ -282,6 +284,7 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
            WHERE EXISTS (
              SELECT 1 FROM member_totp_factors
              WHERE member_id = ?
+               AND encrypted_secret = ?
                AND verified_at IS NULL
                AND (last_used_step IS NULL OR last_used_step < ?)
            )`,
@@ -292,6 +295,7 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
           hash,
           nowIso,
           input.memberId,
+          row.encrypted_secret,
           checked.matchedStep,
         ),
     ),
@@ -301,9 +305,19 @@ export async function confirmPendingMemberTotpWithRecoveryCodes(
          SET verified_at = ?,
              last_used_step = ?,
              updated_at = ?
-         WHERE member_id = ? AND verified_at IS NULL AND (last_used_step IS NULL OR last_used_step < ?)`,
+         WHERE member_id = ?
+           AND encrypted_secret = ?
+           AND verified_at IS NULL
+           AND (last_used_step IS NULL OR last_used_step < ?)`,
       )
-      .bind(nowIso, checked.matchedStep, nowIso, input.memberId, checked.matchedStep),
+      .bind(
+        nowIso,
+        checked.matchedStep,
+        nowIso,
+        input.memberId,
+        row.encrypted_secret,
+        checked.matchedStep,
+      ),
   ]);
 
   if ((results[results.length - 1]?.meta.changes ?? 0) === 0) {

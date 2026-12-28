@@ -568,5 +568,30 @@ describe("WebAuthn L3 D1 handlers (workerd)", () => {
       (await defaultHandlers.handleDeletePasskey(delReq(key5.credentialId, passkeySession, stepUpToken), authEnv))
         .status,
     ).toBe(200);
+
+    // When requirePostQuantum is true, classical ES256 passkeys do not satisfy lockout backup checks.
+    const pqStrictHandlers = createWebAuthnHandlers({
+      ...baseOpts,
+      requirePostQuantum: true,
+      allowEmailMagicLinkFallback: false,
+      allowOAuthAsFallback: false,
+      allowTotpAsFallback: false,
+    });
+    const pqKey = await registerKey(passkeySession, "PQ Survivor");
+    await env.DB.prepare(
+      `INSERT INTO member_passkeys (credential_id, member_id, cose_alg, public_key_cose, sign_count, backup_eligible, backup_state, created_at, updated_at)
+       VALUES ('es256-legacy', ?, ?, 'cose-es256', 0, 0, 0, ?, ?)`,
+    )
+      .bind(ownerId, COSE_ALG_ES256, now().toISOString(), now().toISOString())
+      .run();
+    // Hybrid handler counts the ES256 passkey as a backup -> 200; PQ-only handler blocks -> 409.
+    expect(
+      (await pqStrictHandlers.handleDeletePasskey(delReq(pqKey.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(409);
+    expect(
+      (await strictHandlers.handleDeletePasskey(delReq(pqKey.credentialId, passkeySession, stepUpToken), authEnv))
+        .status,
+    ).toBe(200);
   });
 });
