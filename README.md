@@ -38,7 +38,7 @@ Tracked publicly on [Board #53](https://github.com/orgs/Colorado-Startups/projec
 
 ## Install
 
-> Note: `@colorado-startups/post-quantum-encrypted-logins` is published on npmjs.org via `.github/workflows/release.yml` OIDC Trusted Publishing (`v0.1.1` live; `v0.2.0` adds PQ-10 native passkey and mobile browser bridges; git tag and GitHub Release `v0.1.0` remain immutable at `d814e098`). The Rust crates (`pq-auth-native` and `pq-auth-tauri`) are not yet published on `crates.io`.
+> Note: `@colorado-startups/post-quantum-encrypted-logins` `v0.2.0` is published on npmjs.org via `.github/workflows/release.yml` OIDC Trusted Publishing (previous releases: `v0.1.1` on npm, and immutable git tag/GitHub Release `v0.1.0` at `d814e098`). The Rust crates (`pq-auth-native` and `pq-auth-tauri`) are not yet published on `crates.io`.
 
 ### TypeScript / Cloudflare Workers (npm)
 
