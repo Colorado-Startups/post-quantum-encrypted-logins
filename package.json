@@ -75,7 +75,7 @@
     "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   },
   "dependencies": {
-    "@colorado-startups/ai-application-connectors": "^0.1.0"
+    "@colorado-startups/ai-application-connectors": "^0.1.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.11.3",
