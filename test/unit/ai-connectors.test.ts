@@ -1,6 +1,8 @@
 import {
   AI_CLIENTS as CANONICAL_AI_CLIENTS,
   AI_CLIENT_IDS as CANONICAL_AI_CLIENT_IDS,
+  getClient,
+  renderClientRecipe,
 } from "@colorado-startups/ai-application-connectors/registry";
 import { describe, expect, it } from "vitest";
 
@@ -110,6 +112,18 @@ describe("ai-connectors registry and metadata", () => {
     for (const isolated of ISOLATED_TENANT_TABLES) {
       expect(AI_CONNECTOR_D1_TABLES).not.toContain(isolated);
     }
+
+    const cfg = { slug: "demo", name: "Demo", mcpUrl: "https://demo.example.org/mcp" };
+    expect(getClient("gemini")?.remoteConfigKind).toBe("geminiHttpUrl");
+    const geminiConfig = JSON.parse(renderClientRecipe("gemini", cfg).remoteConfig);
+    expect(geminiConfig).toEqual({ mcpServers: { demo: { httpUrl: cfg.mcpUrl } } });
+    expect(Object.hasOwn(geminiConfig.mcpServers.demo, "url")).toBe(false);
+
+    expect(getClient("cline")?.remoteConfigKind).toBe("clineStreamableHttp");
+    const clineConfig = JSON.parse(renderClientRecipe("cline", cfg).remoteConfig);
+    expect(clineConfig).toEqual({
+      mcpServers: { demo: { type: "streamableHttp", url: cfg.mcpUrl } },
+    });
   });
 
   it("builds RFC 9728 PRM, RFC 8414 AS metadata (S256-only), and escaped WWW-Authenticate", () => {
