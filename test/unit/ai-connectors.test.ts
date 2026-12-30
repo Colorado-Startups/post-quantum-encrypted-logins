@@ -6,6 +6,7 @@ import {
   detectInstalledClients,
   removeClientConfig,
   resolveClientConfigPath,
+  runConnectCli,
   writeClientConfig,
 } from "@colorado-startups/ai-application-connectors/connect";
 import {
@@ -136,6 +137,18 @@ describe("ai-connectors registry and metadata", () => {
       mcpServers: { demo: { type: "streamableHttp", url: cfg.mcpUrl } },
     });
 
+    // v0.3.2 fixes (#49, #50): mcpServersHttp for jan and claude-code, kilo.jsonc default path
+    expect(getClient("jan")?.remoteConfigKind).toBe("mcpServersHttp");
+    const janConfig = JSON.parse(renderClientRecipe("jan", cfg).remoteConfig);
+    expect(janConfig).toEqual({
+      mcpServers: { demo: { type: "http", url: cfg.mcpUrl } },
+    });
+    const claudeCodeConfig = JSON.parse(renderClientRecipe("claude-code", cfg).remoteConfig);
+    expect(claudeCodeConfig).toEqual({
+      mcpServers: { demo: { type: "http", url: cfg.mcpUrl } },
+    });
+    expect(getClient("kilo")?.configPath).toBe("~/.config/kilo/kilo.jsonc");
+
     // PR #47 docUrl fixes on AI clients
     expect(AI_CLIENTS.kilo.docUrl).toBe("https://kilo.ai/docs/automate/mcp/using-in-kilo-code");
     expect(AI_CLIENTS.boodlebox.docUrl).toBe("https://help.boodlebox.ai/article/connect-mcp-server");
@@ -243,6 +256,76 @@ describe("ai-connectors registry and metadata", () => {
       });
       expect(realRm.changed).toBe(true);
       expect(Object.hasOwn(JSON.parse(fs.readFileSync(stdioFile, "utf8")).mcpServers, "demo-mcp")).toBe(false);
+
+      // v0.3.2: remote claude-code and jan emit type: "http", kilo prefers kilo.jsonc with kilo.json fallback
+      const httpUrl = "https://demo.example.org/mcp";
+      const platform: "darwin" | "linux" | "win32" =
+        process.platform === "win32"
+          ? "win32"
+          : process.platform === "darwin"
+            ? "darwin"
+            : "linux";
+      const cliOpts = { platform, homeDir, env };
+      const codeDry = runConnectCli(
+        [
+          "connect",
+          "--client",
+          "claude-code",
+          "--slug",
+          "demo-mcp",
+          "--name",
+          "Demo MCP",
+          "--url",
+          httpUrl,
+          "--dry-run",
+        ],
+        cliOpts,
+      );
+      expect(codeDry.command).toBe("connect");
+      expect("preview" in codeDry).toBe(true);
+      if (codeDry.command === "connect" && "preview" in codeDry) {
+        expect(codeDry.remoteConfigKind).toBe("mcpServersHttp");
+        expect(JSON.parse(codeDry.preview)).toEqual({
+          mcpServers: { "demo-mcp": { type: "http", url: httpUrl } },
+        });
+      }
+      const janDry = runConnectCli(
+        [
+          "connect",
+          "--client",
+          "jan",
+          "--slug",
+          "demo-mcp",
+          "--name",
+          "Demo MCP",
+          "--url",
+          httpUrl,
+          "--dry-run",
+        ],
+        cliOpts,
+      );
+      expect(janDry.command).toBe("connect");
+      expect("preview" in janDry).toBe(true);
+      if (janDry.command === "connect" && "preview" in janDry) {
+        expect(janDry.remoteConfigKind).toBe("mcpServersHttp");
+        expect(JSON.parse(janDry.preview)).toEqual({
+          mcpServers: { "demo-mcp": { type: "http", url: httpUrl } },
+        });
+      }
+      if (process.platform !== "win32") {
+        const kiloDir =
+          platform === "darwin"
+            ? path.join(homeDir, ".config", "kilo")
+            : path.join(env.XDG_CONFIG_HOME, "kilo");
+        const kiloJsonc = path.join(kiloDir, "kilo.jsonc");
+        const kiloJson = path.join(kiloDir, "kilo.json");
+        fs.mkdirSync(kiloDir, { recursive: true });
+        expect(resolveClientConfigPath("kilo", cliOpts)).toBe(kiloJsonc);
+        fs.writeFileSync(kiloJson, "{}");
+        expect(resolveClientConfigPath("kilo", cliOpts)).toBe(kiloJson);
+        fs.writeFileSync(kiloJsonc, "{}");
+        expect(resolveClientConfigPath("kilo", cliOpts)).toBe(kiloJsonc);
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
