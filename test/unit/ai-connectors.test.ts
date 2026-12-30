@@ -1,6 +1,17 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  detectInstalledClients,
+  removeClientConfig,
+  resolveClientConfigPath,
+  writeClientConfig,
+} from "@colorado-startups/ai-application-connectors/connect";
 import {
   AI_CLIENTS as CANONICAL_AI_CLIENTS,
   AI_CLIENT_IDS as CANONICAL_AI_CLIENT_IDS,
+  CONFIG_PLATFORMS,
   getClient,
   renderClientRecipe,
 } from "@colorado-startups/ai-application-connectors/registry";
@@ -124,6 +135,117 @@ describe("ai-connectors registry and metadata", () => {
     expect(clineConfig).toEqual({
       mcpServers: { demo: { type: "streamableHttp", url: cfg.mcpUrl } },
     });
+
+    // PR #47 docUrl fixes on AI clients
+    expect(AI_CLIENTS.kilo.docUrl).toBe("https://kilo.ai/docs/automate/mcp/using-in-kilo-code");
+    expect(AI_CLIENTS.boodlebox.docUrl).toBe("https://help.boodlebox.ai/article/connect-mcp-server");
+
+    // AAC-9 per-OS configPaths metadata
+    expect([...CONFIG_PLATFORMS]).toEqual(["darwin", "linux", "win32"]);
+    const claudePaths = getClient("claude")?.configPaths;
+    expect(typeof claudePaths?.darwin).toBe("string");
+    expect(typeof claudePaths?.linux).toBe("string");
+    expect(typeof claudePaths?.win32).toBe("string");
+    expect(getClient("boodlebox")?.configPaths).toBeNull();
+  });
+
+  it("exercises AAC-9/AAC-10 path resolution, symlink-safe detection, and stdio/dryRun helpers", () => {
+    expect(
+      resolveClientConfigPath("claude", { platform: "darwin", homeDir: "/Users/demo" }),
+    ).toBe("/Users/demo/Library/Application Support/Claude/claude_desktop_config.json");
+    expect(
+      resolveClientConfigPath("boodlebox", { platform: "linux", homeDir: "/home/demo" }),
+    ).toBeNull();
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pq-aac-connect-"));
+    try {
+      const homeDir = path.join(dir, "home");
+      const env = { XDG_CONFIG_HOME: path.join(dir, "xdg-config") };
+      const hermesConfig = path.join(homeDir, ".hermes", "config.yaml");
+      fs.mkdirSync(path.dirname(hermesConfig), { recursive: true });
+      fs.writeFileSync(hermesConfig, "mcp_servers: {}\n");
+
+      const claudeConfig = resolveClientConfigPath("claude", {
+        platform: "darwin",
+        homeDir,
+        env,
+      });
+      expect(claudeConfig).not.toBeNull();
+      fs.mkdirSync(path.dirname(claudeConfig!), { recursive: true });
+      const target = path.join(dir, "real-claude.json");
+      fs.writeFileSync(target, "{}");
+      fs.symlinkSync(target, claudeConfig!);
+
+      const detected = detectInstalledClients({
+        platform: "darwin",
+        homeDir,
+        env,
+        clientIds: ["hermes", "claude", "goose", "boodlebox"],
+        includeMissing: true,
+      });
+      const byId = new Map(detected.map((entry) => [entry.id, entry]));
+      expect(byId.get("hermes")?.installed).toBe(true);
+      expect(byId.get("hermes")?.reason).toBe("config_file");
+      expect(byId.get("claude")?.installed).toBe(false);
+      expect(byId.get("claude")?.symlinkRefused).toBe(true);
+      expect(byId.get("claude")?.reason).toBe("symlink_refused");
+      expect(byId.get("goose")?.installed).toBe(false);
+      expect(byId.get("goose")?.reason).toBe("missing");
+      expect(byId.get("boodlebox")?.installed).toBe(false);
+      expect(byId.get("boodlebox")?.reason).toBe("portal_only");
+
+      const stdioFile = path.join(dir, "stdio-claude.json");
+      const dryWrite = writeClientConfig({
+        filePath: stdioFile,
+        clientId: "claude",
+        slug: "demo-mcp",
+        name: "Demo MCP",
+        transport: "stdio",
+        stdioPackage: "@example/demo-mcp",
+        dryRun: true,
+      });
+      expect(dryWrite.changed).toBe(true);
+      expect(dryWrite.transport).toBe("stdio");
+      expect(dryWrite.backupPath).toBeNull();
+      expect(JSON.parse(dryWrite.preview).mcpServers["demo-mcp"]).toEqual({
+        command: "npx",
+        args: ["-y", "@example/demo-mcp"],
+      });
+      expect(fs.existsSync(stdioFile)).toBe(false);
+
+      const realWrite = writeClientConfig({
+        filePath: stdioFile,
+        clientId: "claude",
+        slug: "demo-mcp",
+        name: "Demo MCP",
+        transport: "stdio",
+        stdioPackage: "@example/demo-mcp",
+      });
+      expect(realWrite.changed).toBe(true);
+      expect(fs.statSync(stdioFile).mode & 0o777).toBe(0o600);
+
+      const dryRm = removeClientConfig({
+        filePath: stdioFile,
+        clientId: "claude",
+        slug: "demo-mcp",
+        dryRun: true,
+      });
+      expect(dryRm.changed).toBe(true);
+      expect(dryRm.backupPath).toBeNull();
+      expect(dryRm.preview).not.toBeNull();
+      expect(Object.hasOwn(JSON.parse(dryRm.preview!).mcpServers, "demo-mcp")).toBe(false);
+      expect(Object.hasOwn(JSON.parse(fs.readFileSync(stdioFile, "utf8")).mcpServers, "demo-mcp")).toBe(true);
+
+      const realRm = removeClientConfig({
+        filePath: stdioFile,
+        clientId: "claude",
+        slug: "demo-mcp",
+      });
+      expect(realRm.changed).toBe(true);
+      expect(Object.hasOwn(JSON.parse(fs.readFileSync(stdioFile, "utf8")).mcpServers, "demo-mcp")).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("builds RFC 9728 PRM, RFC 8414 AS metadata (S256-only), and escaped WWW-Authenticate", () => {

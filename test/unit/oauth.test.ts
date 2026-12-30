@@ -1,4 +1,5 @@
 import {
+  getOAuthProvider,
   OAUTH_PROVIDERS as CANONICAL_OAUTH_PROVIDERS,
   OAUTH_PROVIDER_IDS as CANONICAL_OAUTH_PROVIDER_IDS,
 } from "@colorado-startups/ai-application-connectors/registry";
@@ -134,6 +135,22 @@ describe("oauth catalog & security primitives", () => {
       expect(Object.hasOwn(cfg, "jwksUrl")).toBe(entry.jwksUrl !== null);
       expect(Object.hasOwn(cfg, "issuer")).toBe(entry.issuer !== null || entry.id === "apple");
       expect(Object.hasOwn(cfg, "responseMode")).toBe(entry.responseMode !== null);
+    }
+
+    // PR #47 docUrl fixes and 6 OIDC issuer/jwksUrl additions
+    expect(getOAuthProvider("civitai")?.docUrl).toBe("https://developer.civitai.com/site/oauth/");
+    expect(getOAuthProvider("orcid")?.docUrl).toBe("https://info.orcid.org/documentation/api-tutorials/");
+    expect(PROVIDER_CONFIGS.microsoft.issuer).toBeUndefined();
+    for (const [id, issuer, jwksUrl] of [
+      ["huggingface", "https://huggingface.co", "https://huggingface.co/oauth/jwks"],
+      ["google", "https://accounts.google.com", "https://www.googleapis.com/oauth2/v3/certs"],
+      ["gitlab", "https://gitlab.com", "https://gitlab.com/oauth/discovery/keys"],
+      ["linkedin", "https://www.linkedin.com/oauth", "https://www.linkedin.com/oauth/openid/jwks"],
+      ["slack", "https://slack.com", "https://slack.com/openid/connect/keys"],
+      ["orcid", "https://orcid.org", "https://orcid.org/oauth/jwks"],
+    ] as const) {
+      expect(PROVIDER_CONFIGS[id].issuer).toBe(issuer);
+      expect(PROVIDER_CONFIGS[id].jwksUrl).toBe(jwksUrl);
     }
   });
 
